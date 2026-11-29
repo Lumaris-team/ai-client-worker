@@ -1,19 +1,20 @@
 {
-  "name": "repository-template",
+  "name": "ai-client-worker",
   "version": "1.0.0",
   "description": "Cloudflare Workers repository template",
   "packageManager": "npm@11.16.0",
   "engines": {
     "node": ">=20"
   },
-  "main": "src/index.js",
+  "main": "src/index.ts",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "test": "echo \"Tests not configured yet\" && exit 0"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261119.1",
+    "typescript": "^5.6.0",
     "wrangler": "^4.166.0"
-  },
-  "dependencies": {}
+  }
 }
