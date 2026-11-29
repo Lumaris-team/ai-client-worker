@@ -1,16 +1,53 @@
 {
   // Principal informations
-  "name": "worker_name",
-  "main": "src/index.js",
+  "name": "ai-client-worker",
+  "main": "src/index.ts",
   "compatibility_date": "2026-07-19",
-  "workers_dev": true,
+  "workers_dev": false,
   "compatibility_flags": ["nodejs_compat"],
 
-  // Static site
-  "assets": {
-    "directory": "./src/frontend",
-    "binding": "ASSETS"
+  // AI binding (Workers AI)
+  "ai": {
+    "binding": "AI"
   },
+
+  // Custom AI gateways (created by update-client-account if missing):
+  //   AI_GATEWAY_CHAT      — Lumaris AI page (/api/ai/chat + conversations)
+  //   AI_GATEWAY_WORKSPACE — workspace learning features (/run callers)
+  "vars": {
+    "CLOUDFLARE_ACCOUNT_ID": "b0982cefacb7dc212f610a593a8cee36",
+    "DEFAULT_AI_MODEL": "@cf/openai/gpt-oss-120b",
+    "AI_GATEWAY_CHAT": "lumaris-ai-chat",
+    "AI_GATEWAY_WORKSPACE": "lumaris-workspace"
+  },
+
+  // Custom AI gateways ensured by update-client-account before each deploy:
+  //   lumaris-ai-chat      — Lumaris AI page (/api/ai/chat + conversations)
+  //   lumaris-workspace    — workspace learning features (/run callers)
+  "ai_gateways": ["lumaris-ai-chat", "lumaris-workspace"],
+
+  // Secrets Store bindings (JWT_SECRET_KEY injected by update-client-account)
+  "secret_texts": [
+    { "name": "CLOUDFLARE_API_TOKEN", "text": "__UPDATER_TOKEN__" }
+  ],
+
+  // D1 — conversations + deleted chats live in the shared `storage` database
+  "d1_databases": [
+    {
+      "binding": "storage",
+      "database_name": "storage",
+      "database_id": "9cfb9eb2-8f45-4b86-8ab1-3807928e644a"
+    }
+  ],
+
+  // Vectorize — semantic index of conversation messages (chat + chapter Q&A).
+  // 1024 dimensions = @cf/baai/bge-m3 embeddings, cosine metric.
+  "vectorize": [
+    {
+      "binding": "VECTORIZE",
+      "index_name": "lumaris-ai"
+    }
+  ],
 
   // Observability
   "observability": {
