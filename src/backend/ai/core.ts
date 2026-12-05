@@ -13,18 +13,115 @@ type GroqResponseBody = {
   message?: string;
 };
 
+type GeminiResponseBody = {
+  candidates?: Array<{
+    content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+  }>;
+  error?: { message?: string; status?: string } | string;
+  promptFeedback?: { blockReason?: string };
+};
+
+const GEMINI_MODEL = "gemini-3.1-flash-lite";
+
 const GROQ_MODEL_MAP = {
   "@cf/openai/gpt-oss-120b": "openai/gpt-oss-120b",
   "@cf/openai/gpt-oss-20b": "openai/gpt-oss-20b",
   "@cf/meta/llama-3.2-3b-instruct": "openai/gpt-oss-20b",
 };
 
-const GROQ_OUTPUT_INSTRUCTION = `Use the Lumaris rich-text contract for every response:
+const OUTPUT_INSTRUCTION = `Use the Lumaris rich-text contract for every response:
 - First preserve the task's required data format. If strict JSON is requested, return valid JSON only, with the exact requested keys and types; no Markdown fences or prose outside it. Do not add Markdown or HTML inside JSON string values unless that field explicitly requests formatted text.
 - For human-readable prose, use standard Markdown: # headings for visual hierarchy and size, **bold**, *italic*, ordered/unordered lists, and fenced code blocks.
 - Use <mark>text</mark> to highlight and <u>text</u> to underline. For color, only use <span style="color: red">text</span> with one of these names: red, orange, yellow, green, blue, purple, gray. Do not use any other HTML tags, attributes, CSS, or arbitrary font sizes.
 - Prefer Unicode symbols for simple formulas (x², √, ≤); use LaTeX with inline \\( ... \\) or display \\[ ... \\] delimiters for complex formulas. Explain calculations as numbered steps and bold the final result.
 - Keep formatting purposeful and accessible; never sacrifice the requested schema or correctness for styling.`;
+
+function responseError(body, status, fallback) {
+  const error = body?.error;
+  const message = typeof error === "string" ? error : error?.message || body?.message;
+  return message || fallback || `Provider request failed (${status})`;
+}
+
+function groqAssistantContent(body) {
+  const message = body?.choices?.[0]?.message;
+  const content = typeof message?.content === "string" ? message.content : message?.reasoning_content;
+  return typeof content === "string" && content.trim() ? content : null;
+}
+
+function geminiAssistantContent(body) {
+  const parts = body?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return null;
+  const text = parts
+    .filter((part) => typeof part?.text === "string" && part.thought !== true)
+    .map((part) => part.text)
+    .join("")
+    .trim();
+  return text || null;
+}
+
+// Ordered workspace providers — every failure falls through to the next one,
+// and Workers AI is the final fallback when all external providers fail.
+async function callGemini(env, { accountId, gatewayId, message, maxTokens, aigHeaders }) {
+  const response = await fetch(
+    `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/google-ai-studio/v1beta/models/${GEMINI_MODEL}:generateContent`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": env.GEMINI_API_TOKEN,
+        ...aigHeaders,
+      },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: OUTPUT_INSTRUCTION }] },
+        contents: [{ role: "user", parts: [{ text: message }] }],
+        generationConfig: { maxOutputTokens: maxTokens },
+      }),
+    }
+  );
+  const body: GeminiResponseBody | null = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail = typeof body?.error === "string" ? body.error : body?.error?.message;
+    return { ok: false, error: detail || `Gemini request failed (${response.status})` };
+  }
+  const content = geminiAssistantContent(body);
+  if (!content) {
+    const blocked = body?.promptFeedback?.blockReason;
+    return { ok: false, error: blocked ? `Gemini blocked the request (${blocked}).` : "Gemini returned an empty response." };
+  }
+  return { ok: true, model: GEMINI_MODEL, content, raw: body };
+}
+
+async function callGroq(env, { accountId, gatewayId, actualModel, message, maxTokens, aigHeaders }) {
+  const groqModel = GROQ_MODEL_MAP[actualModel] || actualModel;
+  const response = await fetch(
+    `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/groq/chat/completions`,
+    {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${env.GROQ_API_TOKEN}`,
+        "Content-Type": "application/json",
+        ...aigHeaders,
+      },
+      body: JSON.stringify({
+        model: groqModel,
+        messages: [
+          { role: "system", content: OUTPUT_INSTRUCTION },
+          { role: "user", content: message },
+        ],
+        max_tokens: maxTokens,
+      }),
+    }
+  );
+  const body: GroqResponseBody | null = await response.json().catch(() => null);
+  if (!response.ok) {
+    return { ok: false, error: responseError(body, response.status, `Groq request failed (${response.status})`) };
+  }
+  const content = groqAssistantContent(body);
+  if (!content) {
+    return { ok: false, error: "Groq returned an empty assistant response." };
+  }
+  return { ok: true, model: groqModel, content, raw: body };
+}
 
 function gatewayMetadataWithId(metadata, gatewayId) {
   if (!gatewayId) return metadata;
@@ -34,28 +131,6 @@ function gatewayMetadataWithId(metadata, gatewayId) {
       id: gatewayId,
     },
   };
-}
-
-function groqQuotaExhausted(response, body) {
-  if (response.status === 429) return true;
-  if (response.status !== 402) return false;
-  const error = body?.error;
-  const details = typeof error === "string"
-    ? error
-    : `${error?.type || ""} ${error?.code || ""} ${error?.message || ""} ${body?.message || ""}`;
-  return /quota|credit|rate.?limit|billing/i.test(details);
-}
-
-function responseError(body, status) {
-  const error = body?.error;
-  const message = typeof error === "string" ? error : error?.message || body?.message;
-  return message || `Groq request failed (${status})`;
-}
-
-function groqAssistantContent(body) {
-  const message = body?.choices?.[0]?.message;
-  const content = typeof message?.content === "string" ? message.content : message?.reasoning_content;
-  return typeof content === "string" && content.trim() ? content : null;
 }
 
 async function logAssistantResponse(env, {
@@ -126,107 +201,80 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
   const runGateway = gatewayMetadataWithId(gatewayMetadata, options?.gatewayId);
 
   if (options?.useGroq && !isImageModel) {
-    if (!env.GROQ_API_TOKEN) {
-      console.warn("GROQ_API_TOKEN is not configured; using Workers AI for this workspace request.");
+    // Provider chain: Gemini 3.1 Flash-Lite → Groq → Workers AI.
+    // ANY provider failure falls through to the next one.
+    const accountId = env.CLOUDFLARE_ACCOUNT_ID;
+    const gatewayId = options?.gatewayId || env.AI_GATEWAY_WORKSPACE;
+    const aigHeaders: Record<string, string> = {};
+    if (env.AI_GATEWAY_AUTH_TOKEN) {
+      aigHeaders["cf-aig-authorization"] = `Bearer ${env.AI_GATEWAY_AUTH_TOKEN}`;
+    }
+    const messageMetadata = runGateway?.gateway?.metadata;
+    if (messageMetadata) aigHeaders["cf-aig-metadata"] = JSON.stringify(messageMetadata);
+
+    const maxTokens = options.maxTokens || 512;
+    const providers = [];
+    if (env.GEMINI_API_TOKEN) {
+      providers.push({
+        name: "Gemini",
+        call: () => callGemini(env, { accountId, gatewayId, message, maxTokens, aigHeaders }),
+      });
     } else {
-      const accountId = env.CLOUDFLARE_ACCOUNT_ID;
-      const gatewayId = options?.gatewayId || env.AI_GATEWAY_WORKSPACE;
-      if (!accountId || !gatewayId) {
-        return { ok: false, error: "Groq routing requires the workspace AI Gateway configuration." };
-      }
+      console.warn("GEMINI_API_TOKEN is not configured; skipping Gemini for this workspace request.");
+    }
+    if (env.GROQ_API_TOKEN) {
+      providers.push({
+        name: "Groq",
+        call: () => callGroq(env, { accountId, gatewayId, actualModel, message, maxTokens, aigHeaders }),
+      });
+    } else {
+      console.warn("GROQ_API_TOKEN is not configured; skipping Groq for this workspace request.");
+    }
 
-      const groqModel = GROQ_MODEL_MAP[actualModel] || actualModel;
-      const headers: Record<string, string> = {
-        "Authorization": `Bearer ${env.GROQ_API_TOKEN}`,
-        "Content-Type": "application/json",
-      };
-      if (env.AI_GATEWAY_AUTH_TOKEN) {
-        headers["cf-aig-authorization"] = `Bearer ${env.AI_GATEWAY_AUTH_TOKEN}`;
-      }
-      const messageMetadata = runGateway?.gateway?.metadata;
-      if (messageMetadata) headers["cf-aig-metadata"] = JSON.stringify(messageMetadata);
-      const groqResponse = await fetch(
-        `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/groq/chat/completions`,
-        {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            model: groqModel,
-            messages: [
-              { role: "system", content: GROQ_OUTPUT_INSTRUCTION },
-              { role: "user", content: message },
-            ],
-            max_tokens: options.maxTokens || 512,
-          }),
-        }
-      );
-      const parsedGroqBody: unknown = await groqResponse.json().catch(() => null);
-      const groqBody: GroqResponseBody = parsedGroqBody && typeof parsedGroqBody === "object"
-        ? parsedGroqBody as GroqResponseBody
-        : {};
+    if (providers.length && (!accountId || !gatewayId)) {
+      return { ok: false, error: "Workspace AI provider routing requires the AI Gateway configuration." };
+    }
 
-      if (groqResponse.ok) {
-        const content = groqAssistantContent(groqBody);
-        if (!content) {
-          const error = "Groq returned an empty assistant response.";
-          console.error(error);
-          if (conversationId && gatewayMetadataFn) {
-            try {
-              await deleteMessageLogs(env, conversationId, message, "user");
-            } catch (deleteError) {
-              console.error("Failed to remove the empty Groq Gateway log:", deleteError?.message || deleteError);
-            }
-          }
-          return { ok: false, error };
-        }
+    for (const provider of providers) {
+      let attempt;
+      try {
+        attempt = await provider.call();
+      } catch (error) {
+        attempt = { ok: false, error: error?.message || String(error) };
+      }
+      if (attempt.ok) {
         const result = {
           ok: true,
-          model: groqModel,
-          response: content,
-          raw: groqBody,
+          model: attempt.model,
+          response: attempt.content,
+          raw: attempt.raw,
           gatewayMetadata: runGateway,
           conversationId,
           conversationName: runGateway?.gateway?.metadata?.conversationName || null,
-          assistantResponse: content,
+          assistantResponse: attempt.content,
         };
         await logAssistantResponse(env, {
-          gatewayMetadataFn, conversationId, gatewayMetadata: runGateway, content, gatewayId,
+          gatewayMetadataFn, conversationId, gatewayMetadata: runGateway, content: attempt.content, gatewayId,
         });
         await indexConversation(env, options, {
           conversationId,
           conversationName: result.conversationName,
           userContent: message,
-          assistantContent: content,
+          assistantContent: attempt.content,
           gatewayId,
         });
         return result;
       }
-
-      if (groqQuotaExhausted(groqResponse, groqBody)) {
-        console.warn(`Groq quota/rate limit reached (${groqResponse.status}); falling back to Workers AI.`);
-        if (conversationId && gatewayMetadataFn) {
-          try {
-            await deleteMessageLogs(env, conversationId, message, "user");
-          } catch (error) {
-            console.error("Failed to remove the rejected Groq Gateway log:", error?.message || error);
-          }
+      console.warn(`${provider.name} failed: ${attempt.error} — trying next provider.`);
+      if (conversationId && gatewayMetadataFn) {
+        try {
+          await deleteMessageLogs(env, conversationId, message, "user");
+        } catch (error) {
+          console.error(`Failed to remove the rejected ${provider.name} Gateway log:`, error?.message || error);
         }
-      } else {
-        const upstreamError = responseError(groqBody, groqResponse.status);
-        const error = groqResponse.status === 401
-          ? `Authentication rejected by Groq or AI Gateway. Check GROQ_API_TOKEN and, for an authenticated gateway, AI_GATEWAY_AUTH_TOKEN. Details: ${upstreamError}`
-          : upstreamError;
-        console.error(`Groq request failed (${groqResponse.status}):`, error);
-        if (conversationId && gatewayMetadataFn) {
-          try {
-            await deleteMessageLogs(env, conversationId, message, "user");
-          } catch (deleteError) {
-            console.error("Failed to remove the failed Groq Gateway log:", deleteError?.message || deleteError);
-          }
-        }
-        return { ok: false, error };
       }
     }
+    console.warn("All external AI providers failed; falling back to Workers AI.");
   }
   
   // Use Cloudflare Workers AI binding
