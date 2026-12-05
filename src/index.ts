@@ -56,11 +56,13 @@ export default {
       if (path === "run" && method === "POST") {
         const model = body?.model;
         if (!model) return Response.json({ ok: false, error: "model is required" }, { status: 400, headers: JSON_HEADERS });
-        const gatewayId = resolveGatewayId(env, body?.gateway || "workspace");
+        const requestedGateway = body?.gateway || "workspace";
+        const gatewayId = resolveGatewayId(env, requestedGateway);
         const wantsConversation = !!(body?.conversationId || body?.conversationName);
         const result = await callModel(env, model, body?.prompt ?? body?.text ?? "", {
           maxTokens: body?.maxTokens,
           gatewayId,
+          useGroq: requestedGateway === "workspace" || requestedGateway === env.AI_GATEWAY_WORKSPACE,
           ctx,
           conversationId: body?.conversationId || null,
           conversationName: body?.conversationName || null,

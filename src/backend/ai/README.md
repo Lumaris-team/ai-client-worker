@@ -1,6 +1,6 @@
 # AI Service
 
-This directory contains the AI-powered features for the Lumaris platform, integrating with Cloudflare Workers AI to provide intelligent tutoring, web search, image analysis, and advanced reasoning capabilities.
+This directory contains the AI-powered features for the Lumaris platform, integrating with Cloudflare Workers AI and Groq through Cloudflare AI Gateway to provide intelligent tutoring, web search, image analysis, and advanced reasoning capabilities.
 
 ## 📋 Table of Contents
 
@@ -238,6 +238,14 @@ export async function notes_remarks(env, model, params)
 **Functions**:
 - `getGatewayMetadata(env)`: Retrieve gateway configuration and metadata
 - Metadata caching and management
+
+### Workspace model provider
+
+Workspace `/run` requests use Groq through the `lumaris-workspace` AI Gateway when `GROQ_API_TOKEN` is configured. A Groq quota/rate-limit response (HTTP 429, or a quota-related HTTP 402) falls back to Workers AI; other Groq errors are returned explicitly. Image-generation requests continue to use Workers AI, and conversation logging and Vectorize indexing remain enabled.
+
+Set the secret from the `ai-client-worker` directory with `npx wrangler secret put GROQ_API_TOKEN`. Do not add its value to `wrangler.jsonc`; the account updater preserves already-deployed secret bindings when replacing the worker. If the secret is not configured, workspace generation uses Workers AI and logs a warning.
+
+Every Groq request also receives a formatting contract: strict JSON outputs keep their exact schema, while human-readable text uses Markdown, semantic highlight/underline tags, an allowlisted color palette, and LaTeX delimiters. The workspace renderer escapes arbitrary HTML and only renders the supported formatting subset.
 
 ### Limits (`limits.js`)
 
