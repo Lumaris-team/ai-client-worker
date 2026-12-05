@@ -26,9 +26,11 @@
   //   lumaris-workspace    — workspace learning features (/run callers)
   "ai_gateways": ["lumaris-ai-chat", "lumaris-workspace"],
 
-  // Secrets Store bindings (JWT_SECRET_KEY injected by update-client-account)
+  // Configure locally with `npx wrangler secret put GROQ_API_TOKEN`; never commit its value.
+  // The account updater preserves deployed secret bindings when this placeholder is empty.
   "secret_texts": [
-    { "name": "CLOUDFLARE_API_TOKEN", "text": "__UPDATER_TOKEN__" }
+    { "name": "CLOUDFLARE_API_TOKEN", "text": "__UPDATER_TOKEN__" },
+    { "name": "GROQ_API_TOKEN", "text": "" }
   ],
 
   // D1 — conversations + deleted chats live in the shared `storage` database
