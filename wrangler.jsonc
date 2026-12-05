@@ -26,11 +26,13 @@
   //   lumaris-workspace    — workspace learning features (/run callers)
   "ai_gateways": ["lumaris-ai-chat", "lumaris-workspace"],
 
-  // Configure locally with `npx wrangler secret put GROQ_API_TOKEN`; never commit its value.
-  // The account updater preserves deployed secret bindings when this placeholder is empty.
+  // Configure these with `wrangler secret put`; never commit their values.
+  // AI_GATEWAY_AUTH_TOKEN is the gateway Run token; GROQ_API_TOKEN is the Groq provider key.
+  // The account updater preserves deployed secret bindings when placeholders are empty.
   "secret_texts": [
     { "name": "CLOUDFLARE_API_TOKEN", "text": "__UPDATER_TOKEN__" },
-    { "name": "GROQ_API_TOKEN", "text": "" }
+    { "name": "GROQ_API_TOKEN", "text": "" },
+    { "name": "AI_GATEWAY_AUTH_TOKEN", "text": "" }
   ],
 
   // D1 — conversations + deleted chats live in the shared `storage` database

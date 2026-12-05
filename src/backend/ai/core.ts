@@ -140,6 +140,9 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
         "Authorization": `Bearer ${env.GROQ_API_TOKEN}`,
         "Content-Type": "application/json",
       };
+      if (env.AI_GATEWAY_AUTH_TOKEN) {
+        headers["cf-aig-authorization"] = `Bearer ${env.AI_GATEWAY_AUTH_TOKEN}`;
+      }
       const messageMetadata = runGateway?.gateway?.metadata;
       if (messageMetadata) headers["cf-aig-metadata"] = JSON.stringify(messageMetadata);
       const groqResponse = await fetch(
@@ -209,7 +212,10 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
           }
         }
       } else {
-        const error = responseError(groqBody, groqResponse.status);
+        const upstreamError = responseError(groqBody, groqResponse.status);
+        const error = groqResponse.status === 401
+          ? `Authentication rejected by Groq or AI Gateway. Check GROQ_API_TOKEN and, for an authenticated gateway, AI_GATEWAY_AUTH_TOKEN. Details: ${upstreamError}`
+          : upstreamError;
         console.error(`Groq request failed (${groqResponse.status}):`, error);
         if (conversationId && gatewayMetadataFn) {
           try {

@@ -243,7 +243,7 @@ export async function notes_remarks(env, model, params)
 
 Workspace `/run` requests use Groq through the `lumaris-workspace` AI Gateway when `GROQ_API_TOKEN` is configured. A Groq quota/rate-limit response (HTTP 429, or a quota-related HTTP 402) falls back to Workers AI; other Groq errors are returned explicitly. Image-generation requests continue to use Workers AI, and conversation logging and Vectorize indexing remain enabled.
 
-Set the secret from the `ai-client-worker` directory with `npx wrangler secret put GROQ_API_TOKEN`. Do not add its value to `wrangler.jsonc`; the account updater preserves already-deployed secret bindings when replacing the worker. If the secret is not configured, workspace generation uses Workers AI and logs a warning.
+Set the secrets from the `ai-client-worker` directory with `npx wrangler secret put GROQ_API_TOKEN` and `npx wrangler secret put AI_GATEWAY_AUTH_TOKEN`. `GROQ_API_TOKEN` is the Groq provider key; `AI_GATEWAY_AUTH_TOKEN` is created in AI Gateway Settings with the `Run` permission and is sent as `cf-aig-authorization` for authenticated gateways. Do not add either value to `wrangler.jsonc`; the account updater preserves already-deployed secret bindings when replacing the worker. If the Groq secret is not configured, workspace generation uses Workers AI and logs a warning.
 
 Every Groq request also receives a formatting contract: strict JSON outputs keep their exact schema, while human-readable text uses Markdown, semantic highlight/underline tags, an allowlisted color palette, and LaTeX delimiters. The workspace renderer escapes arbitrary HTML and only renders the supported formatting subset.
 
