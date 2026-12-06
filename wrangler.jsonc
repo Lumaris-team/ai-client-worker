@@ -42,7 +42,7 @@
     {
       "binding": "storage",
       "database_name": "storage",
-      "database_id": "__D1_ID_storage__"
+      "database_id": "9cfb9eb2-8f45-4b86-8ab1-3807928e644a"
     }
   ],
 
@@ -52,6 +52,17 @@
     {
       "binding": "VECTORIZE",
       "index_name": "lumaris-ai"
+    }
+  ],
+
+  // AI Search — workspace context retrieval. Instances (namespace "default")
+  // are D1-backed: lumaris-subjects / lumaris-learning / lumaris-timetable /
+  // lumaris-school. Queried through the internal /search route below; when an
+  // instance is missing or empty the caller falls back to D1 descriptors.
+  "ai_search_namespaces": [
+    {
+      "binding": "AI_SEARCH",
+      "namespace": "default"
     }
   ],
 

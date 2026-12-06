@@ -71,6 +71,36 @@ export default {
         return Response.json(result, { headers: JSON_HEADERS });
       }
 
+      // AI Search retrieval — workspace callers look up relevant D1-backed
+      // documents (chapters, sessions, tasks, school data) before prompting
+      // the model. Returns { ok, chunks } — never throws for missing
+      // instances so callers can fall back to direct D1 descriptors.
+      if (path === "search" && method === "POST") {
+        const instance = String(body?.instance || "");
+        if (!/^[a-z0-9][a-z0-9-]{0,62}$/i.test(instance)) {
+          return Response.json({ ok: false, error: "invalid instance name" }, { headers: JSON_HEADERS });
+        }
+        if (!env.AI_SEARCH?.get) {
+          return Response.json({ ok: false, error: "AI_SEARCH binding not configured" }, { headers: JSON_HEADERS });
+        }
+        try {
+          const inst = env.AI_SEARCH.get(instance);
+          const result = await inst.search({
+            query: String(body?.query || "").slice(0, 2000),
+            ai_search_options: {
+              retrieval: {
+                max_num_results: Math.min(50, Math.max(1, Number(body?.topK) || 8)),
+                match_threshold: body?.threshold ?? 0.35,
+                ...(body?.filters && typeof body.filters === "object" ? { filters: body.filters } : {}),
+              },
+            },
+          });
+          return Response.json({ ok: true, chunks: result?.chunks || [] }, { headers: JSON_HEADERS });
+        } catch (e) {
+          return Response.json({ ok: false, error: e?.message || "AI Search failed" }, { headers: JSON_HEADERS });
+        }
+      }
+
       // Everything else goes through the AI router (categories, chat,
       // conversations, limits, <category>/ask…). The query string matters
       // (conversations?limit=&offset=).
