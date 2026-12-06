@@ -32,8 +32,11 @@ const GROQ_MODEL_MAP = {
 const OUTPUT_INSTRUCTION = `Use the Lumaris rich-text contract for every response:
 - First preserve the task's required data format. If strict JSON is requested, return valid JSON only, with the exact requested keys and types; no Markdown fences or prose outside it. Do not add Markdown or HTML inside JSON string values unless that field explicitly requests formatted text.
 - For human-readable prose, use standard Markdown: # headings for visual hierarchy and size, **bold**, *italic*, ordered/unordered lists, and fenced code blocks.
+- Use pipe tables (| col | col | with a |---|---| separator) for comparisons and data — never fake tables with spaces.
 - Use <mark>text</mark> to highlight and <u>text</u> to underline. For color, only use <span style="color: red">text</span> with one of these names: red, orange, yellow, green, blue, purple, gray. Do not use any other HTML tags, attributes, CSS, or arbitrary font sizes.
-- Prefer Unicode symbols for simple formulas (x², √, ≤); use LaTeX with inline \\( ... \\) or display \\[ ... \\] delimiters for complex formulas. Explain calculations as numbered steps and bold the final result.
+- For formulas and calculations ALWAYS use LaTeX: inline \\(...\\) and display \\[...\\] on its own line. Never write math as plain text.
+- You may wrap key content in :::type encadrés on their own lines: :::note, :::important, :::attention, :::piege, :::exemple, :::methode, :::formule, :::synthetise, :::question — use them for definitions to memorize, formulas, method steps, traps and examples.
+- Prefer Unicode symbols for simple formulas (x², √, ≤); explain calculations as numbered steps and bold the final result.
 - Keep formatting purposeful and accessible; never sacrifice the requested schema or correctness for styling.`;
 
 function responseError(body, status, fallback) {
@@ -245,6 +248,7 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
       if (attempt.ok) {
         const result = {
           ok: true,
+          provider: provider.name,
           model: attempt.model,
           response: attempt.content,
           raw: attempt.raw,
@@ -356,6 +360,7 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
       // Build result object
       const result = {
         ok: true,
+        provider: "Workers AI",
         model: actualModel,
         response: content,
         raw: response,
