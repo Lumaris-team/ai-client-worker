@@ -1,7 +1,57 @@
 // Using Cloudflare AI Gateway logs API for token usage analytics
+import { fetchGatewayLogs } from "./gateway_logs.js";
+
+// Bucket a gateway log entry by provider. Workers AI models keep the @cf/
+// prefix; everything else reaching the gateway is an external provider —
+// Gemini calls carry "gemini" in the model id, the rest is Groq.
+function providerOfModel(model) {
+  const m = String(model || "").toLowerCase();
+  if (m.startsWith("@cf/")) return "workers_ai";
+  if (m.includes("gemini")) return "gemini";
+  return "groq";
+}
+
+// Today's token usage per provider, aggregated from AI Gateway logs across
+// every configured gateway (workspace + chat). External providers have no
+// daily quota — the frontend renders each provider's share of the total.
+async function fetchProviderTokens(env) {
+  const accountId = env.CLOUDFLARE_ACCOUNT_ID;
+  const apiToken = env.CLOUDFLARE_API_TOKEN;
+  if (!accountId || !apiToken) return null;
+
+  const now = new Date();
+  const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const totals = { workers_ai: 0, gemini: 0, groq: 0 };
+  const gateways = [...new Set(
+    [env.AI_GATEWAY_WORKSPACE, env.AI_GATEWAY_CHAT, env.GATEWAY_ID].filter(Boolean)
+  )];
+
+  for (const gatewayId of gateways) {
+    // Pages are newest-first; stop as soon as a page reaches pre-today logs.
+    for (let page = 1; page <= 10; page++) {
+      const { logs, hasMore } = await fetchGatewayLogs(env, { limit: 50, page, gatewayId });
+      if (!logs?.length) break;
+      let reachedOld = false;
+      for (const log of logs) {
+        const created = new Date(log.created_at);
+        if (created < startOfDay) { reachedOld = true; break; }
+        const tokens = (Number(log.tokens_in) || 0) + (Number(log.tokens_out) || 0);
+        const provider = providerOfModel(log.model);
+        if (provider in totals) totals[provider] += tokens;
+      }
+      if (reachedOld || !hasMore) break;
+    }
+  }
+
+  return {
+    workers_ai: { used: totals.workers_ai, unit: "tokens" },
+    gemini: { used: totals.gemini, unit: "tokens" },
+    groq: { used: totals.groq, unit: "tokens" },
+  };
+}
 
 // Fetch AI usage limits from Cloudflare AI Gateway logs API
-export async function fetchCloudflareLimits(env) {
+async function fetchCloudflareLimitsInner(env) {
   const accountId = env.CLOUDFLARE_ACCOUNT_ID;
   const apiToken = env.CLOUDFLARE_API_TOKEN;
   const gatewayId = env.AI_GATEWAY_CHAT || env.GATEWAY_ID || env.AI_GATEWAY_WORKSPACE;
@@ -297,6 +347,19 @@ async function fetchFromGatewayLogs(accountId, apiToken, gatewayId) {
       models: []
     };
   }
+}
+
+// Exported entry point: daily neurons (GraphQL/gateway fallback) + per-provider
+// token breakdown (gemini / groq / workers_ai) for the settings stats rings.
+export async function fetchCloudflareLimits(env) {
+  const [limits, providers] = await Promise.all([
+    fetchCloudflareLimitsInner(env),
+    fetchProviderTokens(env).catch((error) => {
+      console.error("Provider token breakdown failed:", error?.message || error);
+      return null;
+    }),
+  ]);
+  return providers ? { ...limits, providers } : limits;
 }
 
 // Helper function to extract brand from model ID
