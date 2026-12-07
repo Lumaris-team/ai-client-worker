@@ -71,6 +71,45 @@ export default {
         return Response.json(result, { headers: JSON_HEADERS });
       }
 
+      // Speech-to-text — workspace voice import on browsers without the Web
+      // Speech API (Firefox, Safari, Opera…). Accepts {audio: base64, mime}
+      // and forwards to Groq Whisper (whisper-large-v3, ~10× realtime).
+      if (path === "transcribe" && method === "POST") {
+        if (!env.GROQ_API_TOKEN) {
+          return Response.json({ ok: false, error: "GROQ_API_TOKEN is not configured" }, { status: 500, headers: JSON_HEADERS });
+        }
+        const b64 = String(body?.audio || "");
+        const mime = String(body?.mime || "audio/webm").slice(0, 60);
+        if (!b64) return Response.json({ ok: false, error: "audio is required" }, { status: 400, headers: JSON_HEADERS });
+        if (b64.length > 40 * 1024 * 1024) {
+          return Response.json({ ok: false, error: "audio too large (max ~30 Mo)" }, { status: 413, headers: JSON_HEADERS });
+        }
+        try {
+          const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+          const ext = mime.includes("mp4") || mime.includes("aac") || mime.includes("m4a") ? "m4a"
+            : mime.includes("ogg") ? "ogg"
+            : mime.includes("mpeg") || mime.includes("mp3") ? "mp3"
+            : mime.includes("wav") ? "wav" : "webm";
+          const fd = new FormData();
+          fd.append("file", new Blob([bytes], { type: mime }), `audio.${ext}`);
+          fd.append("model", "whisper-large-v3");
+          fd.append("language", "fr");
+          fd.append("response_format", "json");
+          const res = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
+            method: "POST",
+            headers: { Authorization: `Bearer ${env.GROQ_API_TOKEN}` },
+            body: fd,
+          });
+          const data: any = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            return Response.json({ ok: false, error: data?.error?.message || `Groq transcription failed (${res.status})` }, { status: 502, headers: JSON_HEADERS });
+          }
+          return Response.json({ ok: true, text: String(data?.text || "").trim() }, { headers: JSON_HEADERS });
+        } catch (e: any) {
+          return Response.json({ ok: false, error: e?.message || "Transcription failed" }, { status: 500, headers: JSON_HEADERS });
+        }
+      }
+
       // AI Search retrieval — workspace callers look up relevant D1-backed
       // documents (chapters, sessions, tasks, school data) before prompting
       // the model. Returns { ok, chunks } — never throws for missing
