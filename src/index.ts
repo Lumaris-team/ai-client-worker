@@ -80,6 +80,10 @@ export default {
         }
         const b64 = String(body?.audio || "");
         const mime = String(body?.mime || "audio/webm").slice(0, 60);
+        // Dictation language — ISO-639-1 ("fr", "en"…). Invalid/missing → French.
+        // Latin ("la") is not a Whisper language → omit it (auto-detect).
+        const rawLang = String(body?.lang || "").trim().toLowerCase();
+        const whisperLang = /^[a-z]{2}$/.test(rawLang) ? rawLang : "fr";
         if (!b64) return Response.json({ ok: false, error: "audio is required" }, { status: 400, headers: JSON_HEADERS });
         if (b64.length > 40 * 1024 * 1024) {
           return Response.json({ ok: false, error: "audio too large (max ~30 Mo)" }, { status: 413, headers: JSON_HEADERS });
@@ -93,7 +97,7 @@ export default {
           const fd = new FormData();
           fd.append("file", new Blob([bytes], { type: mime }), `audio.${ext}`);
           fd.append("model", "whisper-large-v3");
-          fd.append("language", "fr");
+          if (whisperLang !== "la") fd.append("language", whisperLang);
           fd.append("response_format", "json");
           const res = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
             method: "POST",
