@@ -64,9 +64,9 @@ function geminiAssistantContent(body) {
 
 // Ordered workspace providers — every failure falls through to the next one,
 // and Workers AI is the final fallback when all external providers fail.
-async function callGemini(env, { accountId, gatewayId, message, maxTokens, aigHeaders }) {
+async function callGemini(env, { accountId, gatewayId, message, maxTokens, aigHeaders, model = GEMINI_MODEL }) {
   const response = await fetch(
-    `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/google-ai-studio/v1beta/models/${GEMINI_MODEL}:generateContent`,
+    `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/google-ai-studio/v1beta/models/${model}:generateContent`,
     {
       method: "POST",
       headers: {
@@ -91,11 +91,11 @@ async function callGemini(env, { accountId, gatewayId, message, maxTokens, aigHe
     const blocked = body?.promptFeedback?.blockReason;
     return { ok: false, error: blocked ? `Gemini blocked the request (${blocked}).` : "Gemini returned an empty response." };
   }
-  return { ok: true, model: GEMINI_MODEL, content, raw: body };
+  return { ok: true, model, content, raw: body };
 }
 
-async function callGroq(env, { accountId, gatewayId, actualModel, message, maxTokens, aigHeaders }) {
-  const groqModel = GROQ_MODEL_MAP[actualModel] || actualModel;
+async function callGroq(env, { accountId, gatewayId, actualModel, message, maxTokens, aigHeaders, groqModel: groqModelOverride = null }) {
+  const groqModel = groqModelOverride || GROQ_MODEL_MAP[actualModel] || actualModel;
   const response = await fetch(
     `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/groq/chat/completions`,
     {
@@ -173,6 +173,151 @@ async function indexConversation(env, options, {
   else await indexing;
 }
 
+// ---------- Per-context provider plans (workspace settings) ----------
+// The settings page stores one plan per AI context (lesson, revision,
+// exercise, assistant…) in workspace_prefs under setting "ai.<context>":
+//   { providers: [{ provider, model, use_search, halt_on_error, enabled }] }
+// When a plan exists it fully replaces the default provider chain.
+
+const SEARCH_INSTANCES = ["lumaris-subjects", "lumaris-learning", "lumaris-timetable", "lumaris-school"];
+
+async function loadContextPlan(env, options) {
+  const context = options?.context;
+  if (!context || !env.SETTINGS_DB?.prepare) return null;
+  try {
+    const userId = options?.userId || "default";
+    const row = await env.SETTINGS_DB.prepare(
+      "SELECT value FROM workspace_prefs WHERE user_id = ? AND setting = ? AND active != '0'"
+    ).bind(userId, `ai.${context}`).first();
+    if (!row?.value) return null;
+    const plan = JSON.parse(row.value);
+    return Array.isArray(plan?.providers) && plan.providers.length ? plan : null;
+  } catch {
+    return null;
+  }
+}
+
+// AI Search context for providers that opted in — queries every workspace
+// instance and prepends the chunks to the prompt.
+async function searchContext(env, prompt) {
+  if (!env.AI_SEARCH?.get) return "";
+  const chunks = [];
+  await Promise.all(SEARCH_INSTANCES.map(async (name) => {
+    try {
+      const result = await env.AI_SEARCH.get(name).search({
+        query: String(prompt).slice(0, 1500),
+        ai_search_options: { retrieval: { max_num_results: 4, match_threshold: 0.35 } },
+      });
+      for (const c of result?.chunks || []) {
+        const text = c?.text || c?.content || "";
+        if (text) chunks.push(String(text).slice(0, 1200));
+      }
+    } catch { /* instance missing/empty — skip */ }
+  }));
+  if (!chunks.length) return "";
+  return `=== CONTEXTE (AI Search) ===\n${chunks.slice(0, 12).join("\n---\n")}`;
+}
+
+function workersAiContent(response) {
+  if (response?.choices?.[0]?.message?.content) return response.choices[0].message.content;
+  if (response?.choices?.[0]?.message?.reasoning_content) return response.choices[0].message.reasoning_content;
+  if (typeof response === "string") return response;
+  if (response?.response) return response.response;
+  if (response?.result) return response.result;
+  if (response?.generated_text) return response.generated_text;
+  return "";
+}
+
+async function callPlannedProvider(env, entry, ctxArgs) {
+  const { accountId, gatewayId, maxTokens, aigHeaders, actualModel } = ctxArgs;
+  const kind = String(entry?.provider || "").toLowerCase();
+  if (kind === "gemini") {
+    if (!env.GEMINI_API_TOKEN) return { ok: false, error: "GEMINI_API_TOKEN not configured" };
+    return await callGemini(env, { accountId, gatewayId, message: ctxArgs.message, maxTokens, aigHeaders, model: entry.model });
+  }
+  if (kind === "groq") {
+    if (!env.GROQ_API_TOKEN) return { ok: false, error: "GROQ_API_TOKEN not configured" };
+    return await callGroq(env, { accountId, gatewayId, actualModel, message: ctxArgs.message, maxTokens, aigHeaders, groqModel: entry.model });
+  }
+  if (kind === "workers" || kind === "workers_ai" || kind === "workers-ai") {
+    if (!env.AI) return { ok: false, error: "Workers AI binding not configured" };
+    const model = entry.model || actualModel;
+    const response = await env.AI.run(model, {
+      messages: [{ role: "user", content: ctxArgs.message }],
+      max_tokens: maxTokens,
+    }, ctxArgs.runGateway);
+    const content = workersAiContent(response);
+    if (!content) return { ok: false, error: "Workers AI returned an empty response." };
+    return { ok: true, model, content, raw: response };
+  }
+  return { ok: false, error: `Unknown provider '${entry?.provider}'` };
+}
+
+async function runProviderPlan(env, plan, shared) {
+  const { message, maxTokens, options, runGateway, conversationId, gatewayMetadataFn } = shared;
+  const accountId = env.CLOUDFLARE_ACCOUNT_ID;
+  const gatewayId = options?.gatewayId || env.AI_GATEWAY_WORKSPACE;
+  const aigHeaders = {};
+  if (env.AI_GATEWAY_AUTH_TOKEN) aigHeaders["cf-aig-authorization"] = `Bearer ${env.AI_GATEWAY_AUTH_TOKEN}`;
+  const messageMetadata = runGateway?.gateway?.metadata;
+  if (messageMetadata) aigHeaders["cf-aig-metadata"] = JSON.stringify(messageMetadata);
+
+  const errors = [];
+  for (const entry of plan.providers) {
+    if (entry?.enabled === false) continue;
+    let msg = message;
+    if (entry?.use_search) {
+      const ctxBlock = await searchContext(env, message).catch(() => "");
+      if (ctxBlock) msg = `${ctxBlock}\n\n${message}`;
+      else if (entry?.block_on_error) {
+        return { ok: false, error: "AI Search context required but unavailable.", provider: entry.provider };
+      }
+    }
+    let attempt;
+    try {
+      attempt = await callPlannedProvider(env, entry, {
+        accountId, gatewayId, message: msg, maxTokens, aigHeaders,
+        actualModel: options?.model, runGateway,
+      });
+    } catch (e) {
+      attempt = { ok: false, error: e?.message || String(e) };
+    }
+    if (attempt?.ok) {
+      const result = {
+        ok: true,
+        provider: entry.provider,
+        model: attempt.model,
+        response: attempt.content,
+        raw: attempt.raw,
+        gatewayMetadata: runGateway,
+        conversationId,
+        conversationName: runGateway?.gateway?.metadata?.conversationName || null,
+        assistantResponse: attempt.content,
+      };
+      await logAssistantResponse(env, {
+        gatewayMetadataFn, conversationId, gatewayMetadata: runGateway, content: attempt.content, gatewayId,
+      });
+      await indexConversation(env, options, {
+        conversationId,
+        conversationName: result.conversationName,
+        userContent: message,
+        assistantContent: attempt.content,
+        gatewayId,
+      });
+      return result;
+    }
+    errors.push(`${entry.provider}: ${attempt?.error || "failed"}`);
+    console.warn(`Planned provider ${entry.provider} failed: ${attempt?.error} — ${entry?.halt_on_error ? "halting" : "trying next"}.`);
+    if (conversationId && gatewayMetadataFn) {
+      try { await deleteMessageLogs(env, conversationId, message, "user"); } catch { /* best-effort */ }
+    }
+    if (entry?.halt_on_error) {
+      return { ok: false, error: `Provider ${entry.provider} failed and is set to block: ${attempt?.error}`, provider: entry.provider };
+    }
+  }
+  return { ok: false, error: `All configured AI providers failed. ${errors.join(" | ")}`.trim() };
+}
+
 // Simple model caller using Cloudflare Workers AI
 export async function callModel(env, model, prompt, options: any = {}, gatewayMetadataFn = null) {
   const message = typeof prompt === "string" ? prompt : JSON.stringify(prompt);
@@ -202,6 +347,16 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
     conversationId = gatewayMetadata?.gateway?.metadata?.conversationId || conversationId;
   }
   const runGateway = gatewayMetadataWithId(gatewayMetadata, options?.gatewayId);
+
+  // User-configured provider plan for this AI context (settings → workspace).
+  // When present it replaces the default Gemini → Groq → Workers AI chain.
+  const contextPlan = await loadContextPlan(env, options);
+  if (contextPlan) {
+    return await runProviderPlan(env, contextPlan, {
+      message, maxTokens: options.maxTokens || 512, options, runGateway,
+      conversationId, gatewayMetadataFn,
+    });
+  }
 
   if (options?.useGroq && !isImageModel) {
     // Provider chain: Gemini 3.1 Flash-Lite → Groq → Workers AI.

@@ -43,6 +43,11 @@
       "binding": "storage",
       "database_name": "storage",
       "database_id": "9cfb9eb2-8f45-4b86-8ab1-3807928e644a"
+    },
+    {
+      "binding": "SETTINGS_DB",
+      "database_name": "settings",
+      "database_id": "3d41d88a-e2f3-4b30-bfec-97fc49a4004a"
     }
   ],
 
