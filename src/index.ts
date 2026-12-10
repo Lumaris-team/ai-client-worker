@@ -19,6 +19,8 @@
 import { AIfunction } from "./backend/ai/index.js";
 import { callModel } from "./backend/ai/core.js";
 import { getGatewayMetadata } from "./backend/ai/gateway_metadata.js";
+import { enrichHomework, updateHomeworkTask } from "./backend/ai/enrich_homework.js";
+import { listModels } from "./backend/ai/models.js";
 
 const JSON_HEADERS = { "Content-Type": "application/json" };
 
@@ -64,6 +66,8 @@ export default {
           gatewayId,
           useGroq: requestedGateway === "workspace" || requestedGateway === env.AI_GATEWAY_WORKSPACE,
           ctx,
+          context: body?.context || null,
+          userId: body?.userId || null,
           conversationId: body?.conversationId || null,
           conversationName: body?.conversationName || null,
           titleGenerationModel: body?.titleGenerationModel || null,
@@ -112,6 +116,29 @@ export default {
         } catch (e: any) {
           return Response.json({ ok: false, error: e?.message || "Transcription failed" }, { status: 500, headers: JSON_HEADERS });
         }
+      }
+
+      // Live model catalogs for the settings AI-preferences picker.
+      if (path === "models" && method === "GET") {
+        const provider = url.searchParams.get("provider") || "";
+        const result = await listModels(env, provider);
+        return Response.json(result, { status: result?.ok ? 200 : 400, headers: JSON_HEADERS });
+      }
+
+      // Homework enrichment — ed-client-worker's EDsync posts each NEW ED
+      // devoir here; we retrieve workspace context via AI Search and return
+      // a filled task-fields draft (created later with validated=false).
+      if (path === "enrich-homework" && method === "POST") {
+        const result = await enrichHomework(env, body, ctx);
+        return Response.json(result, { headers: JSON_HEADERS });
+      }
+
+      // Homework update — ed-client-worker's EDsync posts here when an
+      // existing devoir is modified or deleted; returns updated task fields
+      // + a French explanation of the change.
+      if (path === "update-homework-task" && method === "POST") {
+        const result = await updateHomeworkTask(env, body, ctx);
+        return Response.json(result, { headers: JSON_HEADERS });
       }
 
       // AI Search retrieval — workspace callers look up relevant D1-backed
