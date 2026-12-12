@@ -7,6 +7,7 @@ import { fetchCloudflareLimits } from "./limits.js";
 import { getConversations, getConversationMessages, deleteConversationLogs, deleteMessageLogs } from "./gateway_logs.js";
 import { deleteConversationVectors } from "./vectorize.js";
 import { getGatewayMetadata } from "./gateway_metadata.js";
+import { normalizeCfModel } from "./models.js";
 
 const CATEGORIES = {
   basic,
@@ -108,7 +109,7 @@ async function fetchCloudflareModels(env) {
     
     // Map Cloudflare API response to our model format
     const models = data.result.map(model => ({
-      id: model.name,
+      id: normalizeCfModel(model.name),
       name: formatModelName(model.name),
       brand: extractBrand(model.name),
       description: model.description || "",

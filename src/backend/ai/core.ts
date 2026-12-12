@@ -1,6 +1,7 @@
 // Using Cloudflare Gateway AI for storage via logs API
 import { deleteMessageLogs } from "./gateway_logs.js";
 import { indexConversationExchange } from "./vectorize.js";
+import { normalizeCfModel } from "./models.js";
 
 type GroqResponseBody = {
   choices?: Array<{
@@ -241,7 +242,7 @@ async function callPlannedProvider(env, entry, ctxArgs) {
   }
   if (kind === "workers" || kind === "workers_ai" || kind === "workers-ai") {
     if (!env.AI) return { ok: false, error: "Workers AI binding not configured" };
-    const model = entry.model || actualModel;
+    const model = normalizeCfModel(entry.model || actualModel);
     const response = await env.AI.run(model, {
       messages: [{ role: "user", content: ctxArgs.message }],
       max_tokens: maxTokens,
@@ -329,6 +330,8 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
     // Model name conversion would require metadata - using as-is for now
     actualModel = model;
   }
+  // Repair ids persisted with a duplicated "@cf/" prefix ("@cf/@cf/…").
+  actualModel = normalizeCfModel(actualModel);
 
   const modelId = (actualModel || "").toLowerCase();
   const isImageModel = modelId.includes("stable-diffusion") ||
