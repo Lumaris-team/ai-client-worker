@@ -100,6 +100,18 @@ async function listGroq(env) {
   return { ok: true, provider: "groq", models };
 }
 
+// Workers AI model ids always start with a single "@cf/" — the catalog API
+// sometimes returns names already prefixed, so collapse any repeats.
+export function normalizeCfModel(id: unknown): string {
+  return String(id || "").trim().replace(/^(@cf\/)+/, "@cf/");
+}
+
+// Text/chat models only — the catalog also lists embeddings, image, audio
+// and reranker tasks that cannot answer a chat prompt.
+const CF_CHAT_TASK = /text-generation|conversational|chat|summarization|question-answering|translation|text-to-text/i;
+const CF_NAME_HINT = /llama|qwen|mistral|gemma|deepseek|gpt-oss|phi|command|hermes|yi|granite|smollm|lfm|arctic|exaone/i;
+const CF_NON_CHAT = /embed|rerank|whisper|stable-diffusion|flux|sound|tts|asr|guard|moderation|bge|e5|bge-m3/i;
+
 async function listWorkersAI(env) {
   if (!env.AI) return { ok: false, error: "Workers AI non configuré" };
   // Live catalog via the account API when a token is available.
@@ -112,13 +124,29 @@ async function listWorkersAI(env) {
       const body: any = await res.json().catch(() => ({}));
       const items = body?.result?.items || body?.result || [];
       if (res.ok && Array.isArray(items) && items.length) {
+        const seen = new Set<string>();
         const models = items
-          .filter((m: any) => /llama|qwen|mistral|gemma|deepseek|gpt-oss|phi|command|hermes|yi/i.test(m.name || ""))
           .map((m: any) => {
-            const id = `@cf/${m.name}`;
+            const raw = String(m?.name || "").replace(/^@cf\//, "");
+            if (!raw || CF_NON_CHAT.test(raw)) return null;
+            const taskName = typeof m?.task === "string" ? m.task : (m?.task?.name || "");
+            // When the API exposes the task, trust it; otherwise fall back to
+            // the model-name heuristic so only chat-capable models are listed.
+            if (taskName ? !CF_CHAT_TASK.test(taskName) : !CF_NAME_HINT.test(raw)) return null;
+            const id = normalizeCfModel(raw);
+            if (seen.has(id)) return null;
+            seen.add(id);
             const info = infoFor(id);
-            return { id, label: m.name, description: describe(id, info), cost: "inclus", quality: info.quality || "" };
-          });
+            const apiDesc = typeof m?.description === "string" ? m.description.slice(0, 140) : "";
+            return {
+              id,
+              label: raw,
+              description: info.description || apiDesc || describe(id, info),
+              cost: "inclus",
+              quality: info.quality || "",
+            };
+          })
+          .filter(Boolean);
         if (models.length) return { ok: true, provider: "workers", models };
       }
     } catch { /* fall through to the curated list */ }
