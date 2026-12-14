@@ -40,6 +40,126 @@ const OUTPUT_INSTRUCTION = `Use the Lumaris rich-text contract for every respons
 - Prefer Unicode symbols for simple formulas (x², √, ≤); explain calculations as numbered steps and bold the final result.
 - Keep formatting purposeful and accessible; never sacrifice the requested schema or correctness for styling.`;
 
+// ---------- Web-search modes (lesson import & friends) ----------
+// The CALLER picks a mode (web_search in the request); the WORKER owns the
+// prompt wording so every provider gets the same contract. Providers with
+// native grounding (Gemini google_search tool) search themselves; providers
+// without a search API get real web results fetched server-side and injected.
+const WEB_SEARCH_MODES: Record<string, string> = {
+  spelling: `WEB SEARCH MODE — SPELLING & GRAMMAR:
+Use web search ONLY to verify spellings, grammar, conjugations and language rules (official dictionaries, grammar references). Correct errors; do not add or remove content.`,
+  quick: `WEB SEARCH MODE — QUICK CHECK:
+Use web search for a light verification pass: obvious factual errors, wrong dates/names/formulas, missing key precision. Fix what is clearly wrong; do not rewrite or expand.`,
+  deep: `WEB SEARCH MODE — IN-DEPTH VERIFICATION:
+Use web search thoroughly: verify every factual claim, date, formula, theorem, name and reference against reliable sources. Correct errors and flag uncertain points; do not invent sources.`,
+  enrich: `WEB SEARCH MODE — ENRICHMENT:
+Use web search to find authoritative information that is missing from the lesson (definitions, examples, context, common pitfalls, up-to-date facts) and integrate it coherently without removing existing content.`,
+};
+
+function normalizeWebSearchMode(value) {
+  const mode = String(value || "").trim().toLowerCase();
+  return WEB_SEARCH_MODES[mode] ? mode : null;
+}
+
+// ---------- Input images (vision imports) ----------
+// options.image = { data: base64, mime } — the requested chat model may be
+// text-only, so each provider routes to a model that actually sees:
+//   Gemini  → inline_data part (any Gemini generateContent model is multimodal)
+//   Groq    → image_url data-URL part on a vision model (Llama 4 Scout)
+//   Workers → dedicated vision models, tried in order
+const VISION_GROQ_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct";
+const VISION_GROQ_HINT = /llama-4-(scout|maverick)|vision/i;
+const VISION_WORKERS_MODELS = [
+  "@cf/meta/llama-4-scout-17b-16e-instruct",
+  "@cf/meta/llama-3.2-11b-vision-instruct",
+];
+
+function normalizeInputImage(image) {
+  if (!image || typeof image !== "object") return null;
+  let data = String(image.data || image.base64 || "").trim();
+  const mime = String(image.mime || image.mimeType || "image/jpeg").slice(0, 60);
+  if (!data || !/^image\//.test(mime)) return null;
+  data = data.replace(/^data:[^;]+;base64,/, "");
+  if (!data || data.length > 16 * 1024 * 1024) return null; // ~12 Mo décodés
+  return { data, mime };
+}
+
+function groqVisionModel(requested) {
+  const id = String(requested || "");
+  return VISION_GROQ_HINT.test(id) ? id : VISION_GROQ_MODEL;
+}
+
+// OpenAI-style user content: plain string for text, parts array with an
+// image_url data-URL when a vision input is attached (Groq + Workers AI).
+function chatUserContent(message, image) {
+  if (!image) return message;
+  return [
+    { type: "text", text: message },
+    { type: "image_url", image_url: { url: `data:${image.mime};base64,${image.data}` } },
+  ];
+}
+
+// Workers AI vision call — tries each vision-capable model in order since
+// catalog availability varies; the requested chat model is ignored here.
+async function runWorkersAi(env, { model, message, maxTokens, image, runGateway }) {
+  const candidates = image ? VISION_WORKERS_MODELS : [model];
+  let lastError = "";
+  for (const m of candidates) {
+    try {
+      const response = await env.AI.run(m, {
+        messages: [{ role: "user", content: chatUserContent(message, image) }],
+        max_tokens: maxTokens,
+      }, runGateway);
+      const content = workersAiContent(response);
+      if (content) return { ok: true, model: m, content, raw: response };
+      lastError = "empty response";
+    } catch (e) {
+      lastError = e?.message || String(e);
+    }
+  }
+  return { ok: false, error: lastError || "Workers AI request failed" };
+}
+
+// Server-side fallback search for providers without native grounding.
+// Free no-key sources: Wikipedia (fr then en) + DuckDuckGo instant answers.
+async function fetchWebContext(query) {
+  const q = String(query || "").replace(/\s+/g, " ").trim().slice(0, 300);
+  if (!q) return "";
+  const snippets = [];
+  const push = (title, text, url) => {
+    const t = String(text || "").replace(/\s+/g, " ").trim().slice(0, 600);
+    if (t) snippets.push(`- ${title}: ${t}${url ? ` (${url})` : ""}`);
+  };
+  try {
+    const wiki = await fetch(
+      `https://fr.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(q)}&limit=3&namespace=0&format=json&origin=*`,
+      { headers: { "User-Agent": "Lumaris/1.0" } }
+    );
+    const data: any = await wiki.json();
+    const titles = Array.isArray(data?.[1]) ? data[1] : [];
+    for (const t of titles.slice(0, 2)) {
+      const sum: any = await fetch(
+        `https://fr.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(t)}`,
+        { headers: { "User-Agent": "Lumaris/1.0" } }
+      ).then((r) => r.json()).catch(() => null);
+      push(`Wikipédia — ${t}`, sum?.extract, sum?.content_urls?.desktop?.page);
+    }
+  } catch { /* wikipedia unreachable — skip */ }
+  try {
+    const ddg = await fetch(
+      `https://api.duckduckgo.com/?q=${encodeURIComponent(q)}&format=json&no_html=1&skip_disambig=1`,
+      { headers: { "User-Agent": "Lumaris/1.0" } }
+    );
+    const data: any = await ddg.json();
+    if (data?.AbstractText) push(data.Heading || "Réponse", data.AbstractText, data.AbstractURL);
+    for (const topic of (Array.isArray(data?.RelatedTopics) ? data.RelatedTopics : []).slice(0, 3)) {
+      push("Web", topic?.Text, topic?.FirstURL);
+    }
+  } catch { /* duckduckgo unreachable — skip */ }
+  if (!snippets.length) return "";
+  return `=== RÉSULTATS DE RECHERCHE WEB (sources à vérifier) ===\n${snippets.slice(0, 6).join("\n")}\n=== FIN RÉSULTATS ===`;
+}
+
 function responseError(body, status, fallback) {
   const error = body?.error;
   const message = typeof error === "string" ? error : error?.message || body?.message;
@@ -65,7 +185,7 @@ function geminiAssistantContent(body) {
 
 // Ordered workspace providers — every failure falls through to the next one,
 // and Workers AI is the final fallback when all external providers fail.
-async function callGemini(env, { accountId, gatewayId, message, maxTokens, aigHeaders, model = GEMINI_MODEL }) {
+async function callGemini(env, { accountId, gatewayId, message, maxTokens, aigHeaders, model = GEMINI_MODEL, webSearch = false, image = null }) {
   const response = await fetch(
     `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/google-ai-studio/v1beta/models/${model}:generateContent`,
     {
@@ -77,8 +197,15 @@ async function callGemini(env, { accountId, gatewayId, message, maxTokens, aigHe
       },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: OUTPUT_INSTRUCTION }] },
-        contents: [{ role: "user", parts: [{ text: message }] }],
+        contents: [{
+          role: "user",
+          parts: [
+            { text: message },
+            ...(image ? [{ inline_data: { mime_type: image.mime, data: image.data } }] : []),
+          ],
+        }],
         generationConfig: { maxOutputTokens: maxTokens },
+        ...(webSearch ? { tools: [{ google_search: {} }] } : {}),
       }),
     }
   );
@@ -95,8 +222,12 @@ async function callGemini(env, { accountId, gatewayId, message, maxTokens, aigHe
   return { ok: true, model, content, raw: body };
 }
 
-async function callGroq(env, { accountId, gatewayId, actualModel, message, maxTokens, aigHeaders, groqModel: groqModelOverride = null }) {
-  const groqModel = groqModelOverride || GROQ_MODEL_MAP[actualModel] || actualModel;
+async function callGroq(env, { accountId, gatewayId, actualModel, message, maxTokens, aigHeaders, groqModel: groqModelOverride = null, image = null }) {
+  const requested = groqModelOverride || GROQ_MODEL_MAP[actualModel] || actualModel;
+  // Image inputs need a vision-capable Groq model — text models (gpt-oss…)
+  // reject image_url parts, so reroute to Llama 4 Scout unless the caller
+  // already picked a vision model.
+  const groqModel = image ? groqVisionModel(requested) : requested;
   const response = await fetch(
     `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/groq/chat/completions`,
     {
@@ -110,7 +241,7 @@ async function callGroq(env, { accountId, gatewayId, actualModel, message, maxTo
         model: groqModel,
         messages: [
           { role: "system", content: OUTPUT_INSTRUCTION },
-          { role: "user", content: message },
+          { role: "user", content: chatUserContent(message, image) },
         ],
         max_tokens: maxTokens,
       }),
@@ -234,28 +365,24 @@ async function callPlannedProvider(env, entry, ctxArgs) {
   const kind = String(entry?.provider || "").toLowerCase();
   if (kind === "gemini") {
     if (!env.GEMINI_API_TOKEN) return { ok: false, error: "GEMINI_API_TOKEN not configured" };
-    return await callGemini(env, { accountId, gatewayId, message: ctxArgs.message, maxTokens, aigHeaders, model: entry.model });
+    return await callGemini(env, { accountId, gatewayId, message: ctxArgs.message, maxTokens, aigHeaders, model: entry.model, webSearch: !!ctxArgs.webSearch, image: ctxArgs.image });
   }
   if (kind === "groq") {
     if (!env.GROQ_API_TOKEN) return { ok: false, error: "GROQ_API_TOKEN not configured" };
-    return await callGroq(env, { accountId, gatewayId, actualModel, message: ctxArgs.message, maxTokens, aigHeaders, groqModel: entry.model });
+    return await callGroq(env, { accountId, gatewayId, actualModel, message: ctxArgs.message, maxTokens, aigHeaders, groqModel: entry.model, image: ctxArgs.image });
   }
   if (kind === "workers" || kind === "workers_ai" || kind === "workers-ai") {
     if (!env.AI) return { ok: false, error: "Workers AI binding not configured" };
     const model = normalizeCfModel(entry.model || actualModel);
-    const response = await env.AI.run(model, {
-      messages: [{ role: "user", content: ctxArgs.message }],
-      max_tokens: maxTokens,
-    }, ctxArgs.runGateway);
-    const content = workersAiContent(response);
-    if (!content) return { ok: false, error: "Workers AI returned an empty response." };
-    return { ok: true, model, content, raw: response };
+    return await runWorkersAi(env, {
+      model, message: ctxArgs.message, maxTokens, image: ctxArgs.image, runGateway: ctxArgs.runGateway,
+    });
   }
   return { ok: false, error: `Unknown provider '${entry?.provider}'` };
 }
 
 async function runProviderPlan(env, plan, shared) {
-  const { message, maxTokens, options, runGateway, conversationId, gatewayMetadataFn } = shared;
+  const { message, maxTokens, options, runGateway, conversationId, gatewayMetadataFn, webMode = null, image = null } = shared;
   const accountId = env.CLOUDFLARE_ACCOUNT_ID;
   const gatewayId = options?.gatewayId || env.AI_GATEWAY_WORKSPACE;
   const aigHeaders = {};
@@ -263,13 +390,27 @@ async function runProviderPlan(env, plan, shared) {
   const messageMetadata = runGateway?.gateway?.metadata;
   if (messageMetadata) aigHeaders["cf-aig-metadata"] = JSON.stringify(messageMetadata);
 
+  // Web-search mode: the instruction goes to every provider; real results are
+  // fetched once (lazily) for providers without native grounding.
+  const webInstruction = webMode ? `\n\n${WEB_SEARCH_MODES[webMode]}` : "";
+  const webQuery = options?.webSearchQuery || message;
+  let webCtxPromise = null;
+  const webCtxFor = (kind) => {
+    if (!webMode || kind === "gemini") return Promise.resolve("");
+    webCtxPromise = webCtxPromise || fetchWebContext(webQuery).catch(() => "");
+    return webCtxPromise;
+  };
+
   const errors = [];
   for (const entry of plan.providers) {
     if (entry?.enabled === false) continue;
-    let msg = message;
+    const kind = String(entry?.provider || "").toLowerCase();
+    let msg = `${message}${webInstruction}`;
+    const webCtx = await webCtxFor(kind);
+    if (webCtx) msg += `\n\n${webCtx}`;
     if (entry?.use_search) {
       const ctxBlock = await searchContext(env, message).catch(() => "");
-      if (ctxBlock) msg = `${ctxBlock}\n\n${message}`;
+      if (ctxBlock) msg = `${ctxBlock}\n\n${msg}`;
       else if (entry?.block_on_error) {
         return { ok: false, error: "AI Search context required but unavailable.", provider: entry.provider };
       }
@@ -278,7 +419,7 @@ async function runProviderPlan(env, plan, shared) {
     try {
       attempt = await callPlannedProvider(env, entry, {
         accountId, gatewayId, message: msg, maxTokens, aigHeaders,
-        actualModel: options?.model, runGateway,
+        actualModel: options?.model, runGateway, webSearch: !!webMode, image,
       });
     } catch (e) {
       attempt = { ok: false, error: e?.message || String(e) };
@@ -351,13 +492,31 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
   }
   const runGateway = gatewayMetadataWithId(gatewayMetadata, options?.gatewayId);
 
+  // Caller-requested web-search mode (web_search): spelling | quick | deep |
+  // enrich. The worker appends the mode instruction to the prompt and picks
+  // the provider-native search (Gemini grounding) or injects fetched results.
+  const webMode = normalizeWebSearchMode(options?.webSearch);
+  const webQuery = options?.webSearchQuery || message;
+  const inputImage = normalizeInputImage(options?.image);
+  const webInstruction = webMode ? `\n\n${WEB_SEARCH_MODES[webMode]}` : "";
+  let webCtxPromise = null;
+  const webMsgFor = async (kind) => {
+    let msg = `${message}${webInstruction}`;
+    if (webMode && kind !== "gemini") {
+      webCtxPromise = webCtxPromise || fetchWebContext(webQuery).catch(() => "");
+      const ctx = await webCtxPromise;
+      if (ctx) msg += `\n\n${ctx}`;
+    }
+    return msg;
+  };
+
   // User-configured provider plan for this AI context (settings → workspace).
   // When present it replaces the default Gemini → Groq → Workers AI chain.
   const contextPlan = await loadContextPlan(env, options);
   if (contextPlan) {
     return await runProviderPlan(env, contextPlan, {
       message, maxTokens: options.maxTokens || 512, options, runGateway,
-      conversationId, gatewayMetadataFn,
+      conversationId, gatewayMetadataFn, webMode, image: inputImage,
     });
   }
 
@@ -378,7 +537,9 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
     if (env.GEMINI_API_TOKEN) {
       providers.push({
         name: "Gemini",
-        call: () => callGemini(env, { accountId, gatewayId, message, maxTokens, aigHeaders }),
+        call: async () => callGemini(env, {
+          accountId, gatewayId, message: await webMsgFor("gemini"), maxTokens, aigHeaders, webSearch: !!webMode, image: inputImage,
+        }),
       });
     } else {
       console.warn("GEMINI_API_TOKEN is not configured; skipping Gemini for this workspace request.");
@@ -386,7 +547,9 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
     if (env.GROQ_API_TOKEN) {
       providers.push({
         name: "Groq",
-        call: () => callGroq(env, { accountId, gatewayId, actualModel, message, maxTokens, aigHeaders }),
+        call: async () => callGroq(env, {
+          accountId, gatewayId, actualModel, message: await webMsgFor("groq"), maxTokens, aigHeaders, image: inputImage,
+        }),
       });
     } else {
       console.warn("GROQ_API_TOKEN is not configured; skipping Groq for this workspace request.");
@@ -450,10 +613,27 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
         aiModel = env.AI.run(actualModel, {
           prompt: message,
         }, runGateway);
+      } else if (inputImage) {
+        // Vision input — route to a Workers AI vision model, not the
+        // requested (possibly text-only) chat model.
+        const attempt = await runWorkersAi(env, {
+          model: actualModel,
+          message: await webMsgFor("workers_ai"),
+          maxTokens: options.maxTokens || 512,
+          image: inputImage,
+          runGateway,
+        });
+        if (attempt.ok) {
+          const content = attempt.content;
+          const response = { choices: [{ message: { content } }] };
+          aiModel = response;
+        } else {
+          throw new Error(attempt.error || "Workers AI vision request failed");
+        }
       } else {
         // Text generation format
         aiModel = env.AI.run(actualModel, {
-          messages: [{ role: "user", content: message }],
+          messages: [{ role: "user", content: await webMsgFor("workers_ai") }],
           max_tokens: options.maxTokens || 512,
         }, runGateway);
       }
