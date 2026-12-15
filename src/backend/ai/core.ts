@@ -30,6 +30,12 @@ const GROQ_MODEL_MAP = {
   "@cf/meta/llama-3.2-3b-instruct": "openai/gpt-oss-20b",
 };
 
+// Modèles Groq retirés de l'API — les plans stockés en settings peuvent
+// encore les référencer : on les réoriente vers le remplaçant courant.
+const GROQ_MODEL_ALIASES: Record<string, string> = {
+  "llama-3.1-8b-instant": "openai/gpt-oss-20b",
+};
+
 const OUTPUT_INSTRUCTION = `Use the Lumaris rich-text contract for every response:
 - First preserve the task's required data format. If strict JSON is requested, return valid JSON only, with the exact requested keys and types; no Markdown fences or prose outside it. Do not add Markdown or HTML inside JSON string values unless that field explicitly requests formatted text.
 - For human-readable prose, use standard Markdown: # headings for visual hierarchy and size, **bold**, *italic*, ordered/unordered lists, and fenced code blocks.
@@ -223,7 +229,8 @@ async function callGemini(env, { accountId, gatewayId, message, maxTokens, aigHe
 }
 
 async function callGroq(env, { accountId, gatewayId, actualModel, message, maxTokens, aigHeaders, groqModel: groqModelOverride = null, image = null }) {
-  const requested = groqModelOverride || GROQ_MODEL_MAP[actualModel] || actualModel;
+  const mapped = groqModelOverride || GROQ_MODEL_MAP[actualModel] || actualModel;
+  const requested = GROQ_MODEL_ALIASES[mapped] || mapped;
   // Image inputs need a vision-capable Groq model — text models (gpt-oss…)
   // reject image_url parts, so reroute to Llama 4 Scout unless the caller
   // already picked a vision model.

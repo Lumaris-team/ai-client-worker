@@ -22,7 +22,6 @@ const MODEL_INFO: Record<string, { cost?: string; quality?: string; description?
   "llama-3.3-70b-versatile": { cost: "peu coûteux", quality: "excellente, rapide", description: "Llama 70B — très bon en français, latence minimale." },
   "openai/gpt-oss-120b": { cost: "peu coûteux", quality: "très bonne", description: "GPT-OSS 120B open-weight via Groq." },
   "openai/gpt-oss-20b": { cost: "très peu coûteux", quality: "correcte", description: "Petit modèle OSS — rapide et économique." },
-  "llama-3.1-8b-instant": { cost: "très peu coûteux", quality: "correcte", description: "8B instantané — le plus rapide des Groq." },
   "meta-llama/llama-4-scout-17b-16e-instruct": { cost: "peu coûteux", quality: "très bonne", description: "Llama 4 Scout — multimodal léger." },
   "qwen/qwen3-32b": { cost: "peu coûteux", quality: "très bonne", description: "Qwen3 32B — bon raisonnement." },
   "moonshotai/kimi-k2-instruct": { cost: "modéré", quality: "excellente", description: "Kimi K2 — très performant en code et texte long." },
