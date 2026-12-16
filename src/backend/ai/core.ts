@@ -373,11 +373,14 @@ async function searchContext(env, prompt) {
 }
 
 function workersAiContent(response) {
-  if (response?.choices?.[0]?.message?.content) return response.choices[0].message.content;
-  if (response?.choices?.[0]?.message?.reasoning_content) return response.choices[0].message.reasoning_content;
+  const msg = response?.choices?.[0]?.message;
+  if (msg?.content) return msg.content;
+  if (msg?.reasoning_content) return msg.reasoning_content;
+  if (typeof msg?.reasoning === "string") return msg.reasoning;
+  if (typeof response?.choices?.[0]?.text === "string") return response.choices[0].text;
   if (typeof response === "string") return response;
-  if (response?.response) return response.response;
-  if (response?.result) return response.result;
+  if (response?.response) return typeof response.response === "string" ? response.response : "";
+  if (response?.result) return typeof response.result === "string" ? response.result : "";
   if (response?.generated_text) return response.generated_text;
   return "";
 }
@@ -690,28 +693,17 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
           content = JSON.stringify(response);
         }
       } else {
-        // OpenAI-style format (REST API)
-        if (response?.choices?.[0]?.message?.content) {
-          content = response.choices[0].message.content;
-          // If content is empty but reasoning_content exists, use reasoning_content
-          if (!content && response.choices[0].message.reasoning_content) {
-            content = response.choices[0].message.reasoning_content;
-          }
-        } else if (response?.choices?.[0]?.message?.reasoning_content) {
-          // Fallback to reasoning_content if content is empty
-          content = response.choices[0].message.reasoning_content;
-        } else if (typeof response === 'string') {
-          content = response;
-        } else if (response?.response) {
-          content = response.response;
-        } else if (response?.result) {
-          content = response.result;
-        } else if (response?.generated_text) {
-          content = response.generated_text;
-        } else {
-          // Last resort: return empty string instead of JSON
-          content = "";
+        // OpenAI-style format (REST API) — shared extractor also covers the
+        // legacy Workers AI shapes (response/result/generated_text) and the
+        // reasoning fields emitted by gpt-oss models when content is empty.
+        content = workersAiContent(response);
+        if (!content && typeof response?.choices?.[0]?.message?.reasoning === "string") {
+          content = response.choices[0].message.reasoning;
         }
+        if (!content && typeof response?.choices?.[0]?.text === "string") {
+          content = response.choices[0].text;
+        }
+        if (content && typeof content !== "string") content = JSON.stringify(content);
       }
       
       // Save assistant response to Gateway logs using a lightweight model call
