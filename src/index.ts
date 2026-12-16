@@ -68,6 +68,7 @@ export default {
           ctx,
           context: body?.context || null,
           userId: body?.userId || null,
+          plan: body?.plan || null,
           webSearch: body?.webSearch || null,
           webSearchQuery: body?.webSearchQuery || null,
           image: body?.image || null,

@@ -320,6 +320,21 @@ async function indexConversation(env, options, {
 
 const SEARCH_INSTANCES = ["lumaris-subjects", "lumaris-learning", "lumaris-timetable", "lumaris-school"];
 
+// Per-call provider plan override (LumaQuiz written-answer grading picks its
+// grader at quiz creation). Same shape as a stored plan; sanitized here.
+function normalizePlanOverride(raw) {
+  const list = Array.isArray(raw?.providers) ? raw.providers : (Array.isArray(raw) ? raw : null);
+  if (!list?.length) return null;
+  const providers = list.slice(0, 4).map((e) => ({
+    provider: String(e?.provider || "").toLowerCase(),
+    model: String(e?.model || "").slice(0, 200),
+    use_search: e?.use_search === true,
+    halt_on_error: e?.halt_on_error === true,
+    enabled: e?.enabled !== false,
+  })).filter((e) => ["gemini", "groq", "workers"].includes(e.provider) && e.model);
+  return providers.length ? { providers } : null;
+}
+
 async function loadContextPlan(env, options) {
   const context = options?.context;
   if (!context || !env.SETTINGS_DB?.prepare) return null;
@@ -519,7 +534,9 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
 
   // User-configured provider plan for this AI context (settings → workspace).
   // When present it replaces the default Gemini → Groq → Workers AI chain.
-  const contextPlan = await loadContextPlan(env, options);
+  // A caller-supplied plan override (e.g. LumaQuiz grader choice) wins over it.
+  const overridePlan = normalizePlanOverride(options?.plan);
+  const contextPlan = overridePlan || await loadContextPlan(env, options);
   if (contextPlan) {
     return await runProviderPlan(env, contextPlan, {
       message, maxTokens: options.maxTokens || 512, options, runGateway,
