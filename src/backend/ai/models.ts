@@ -147,17 +147,15 @@ async function listWorkersAI(env) {
           })
           .filter(Boolean);
         if (models.length) return { ok: true, provider: "workers", models };
+        return { ok: false, error: "Catalogue Workers AI vide" };
       }
-    } catch { /* fall through to the curated list */ }
+      return { ok: false, error: body?.errors?.[0]?.message || `Workers AI models failed (${res.status})` };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || "Workers AI models failed" };
+    }
   }
-  // Curated fallback — main text models hosted on Workers AI.
-  const models = Object.keys(MODEL_INFO)
-    .filter((k) => k.startsWith("@cf/"))
-    .map((id) => {
-      const info = MODEL_INFO[id];
-      return { id, label: id, description: describe(id, info), cost: info.cost || "inclus", quality: info.quality || "" };
-    });
-  return { ok: true, provider: "workers", models };
+  // Pas de liste de repli : sans catalogue live, aucun modèle n'est proposé.
+  return { ok: false, error: "Catalogue Workers AI indisponible (CLOUDFLARE_API_TOKEN absent)" };
 }
 
 const PROVIDER_BLURBS: Record<string, string> = {
