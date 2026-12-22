@@ -348,7 +348,7 @@ export async function AIfunction(env, subpath, method, headers, body, request, c
       });
     });
     
-    console.log("Final categorized models:", categorizedModels);
+
     
     // Also create a flat list of all models for the frontend
     const allModels = cloudflareModels.map(model => ({
@@ -377,15 +377,14 @@ export async function AIfunction(env, subpath, method, headers, body, request, c
     const conversationName = body?.conversationName || null;
     const titleGenerationModel = body?.titleGenerationModel || null;
     
-    console.log("Chat request - category:", category, "model:", model, "prompt:", prompt);
-    console.log("Conversation context - conversationId:", conversationId, "conversationName:", conversationName);
+    if (typeof prompt !== "string" || !prompt.trim()) return { error: "Message vide." };
     if (titleGenerationModel) {
       console.log("Title generation model:", titleGenerationModel);
     }
     
     // Map frontend category names to backend category names
     const mappedCategory = CATEGORY_ALIASES[category] || category;
-    const fn = CATEGORIES[mappedCategory];
+    const fn = Object.hasOwn(CATEGORIES, mappedCategory) ? CATEGORIES[mappedCategory] : null;
     if (!fn) return { error: "unknown category" };
     
     console.log("Using mapped category:", mappedCategory, "function:", fn.name);
@@ -405,7 +404,7 @@ export async function AIfunction(env, subpath, method, headers, body, request, c
     const responseConversationId = resp?.conversationId || conversationId;
     const responseConversationName = resp?.conversationName || conversationName;
     
-    console.log("Response conversationId:", responseConversationId, "conversationName:", responseConversationName);
+
     
     // Add conversation info to response if not already present
     if (!resp.conversationId && responseConversationId) {

@@ -10,7 +10,7 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "test": "echo \"Tests not configured yet\" && exit 0",
+    "test": "node --test test/*.test.mjs",
     "predeploy": "node scripts/predeploy-d1.mjs"
   },
   "devDependencies": {
