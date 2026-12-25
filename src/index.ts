@@ -22,7 +22,7 @@ import { getGatewayMetadata } from "./backend/ai/gateway_metadata.js";
 import { enrichHomework, updateHomeworkTask } from "./backend/ai/enrich_homework.js";
 import { listModels } from "./backend/ai/models.js";
 
-const JSON_HEADERS = { "Content-Type": "application/json" };
+const JSON_HEADERS = { "Content-Type": "application/json", "Cache-Control":"no-store" };
 
 function resolveGatewayId(env, gateway) {
   if (!gateway || gateway === "workspace") return env.AI_GATEWAY_WORKSPACE || env.AI_GATEWAY_CHAT || env.GATEWAY_ID;
@@ -33,6 +33,7 @@ function resolveGatewayId(env, gateway) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    if (url.origin !== "https://ai.internal") return new Response(null, {status:404});
     const path = url.pathname.replace(/^\/+/, "");
     const method = request.method;
 
@@ -182,9 +183,9 @@ export default {
       const result = await AIfunction(env, subpath, method, request.headers, body, request, ctx);
       return Response.json(result, { headers: JSON_HEADERS });
     } catch (e) {
-      console.error("AI worker error:", e?.stack || e);
+      console.error("AI request failed");
       return Response.json(
-        { error: e?.message || "Internal error" },
+        { error: "service_unavailable" },
         { status: 500, headers: JSON_HEADERS }
       );
     }

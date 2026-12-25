@@ -3,6 +3,7 @@
   "name": "ai-client-worker",
   "main": "src/index.ts",
   "compatibility_date": "2026-07-19",
+  "preview_urls": false,
   "workers_dev": false,
   "compatibility_flags": ["nodejs_compat"],
 
@@ -15,7 +16,7 @@
   //   AI_GATEWAY_CHAT      — Lumaris AI page (/api/ai/chat + conversations)
   //   AI_GATEWAY_WORKSPACE — workspace learning features (/run callers)
   "vars": {
-    "CLOUDFLARE_ACCOUNT_ID": "b0982cefacb7dc212f610a593a8cee36",
+    "CLOUDFLARE_ACCOUNT_ID": "",
     "DEFAULT_AI_MODEL": "@cf/openai/gpt-oss-120b",
     "AI_GATEWAY_CHAT": "lumaris-ai-chat",
     "AI_GATEWAY_WORKSPACE": "lumaris-workspace"
@@ -27,13 +28,15 @@
   "ai_gateways": ["lumaris-ai-chat", "lumaris-workspace"],
 
   // Configure these with `wrangler secret put`; never commit their values.
-  // AI_GATEWAY_AUTH_TOKEN is the gateway Run token; GROQ_API_TOKEN and
-  // GEMINI_API_TOKEN are the provider keys (Gemini is tried first).
+  // AI_GATEWAY_AUTH_TOKEN authenticates the gateway. Provider keys are optional.
   // The account updater preserves deployed secret bindings when placeholders are empty.
   "secret_texts": [
-    { "name": "CLOUDFLARE_API_TOKEN", "text": "__UPDATER_TOKEN__" },
+    { "name": "AI_CF_API_TOKEN", "text": "" },
     { "name": "GROQ_API_TOKEN", "text": "" },
     { "name": "GEMINI_API_TOKEN", "text": "" },
+    { "name": "OPENROUTER_API_TOKEN", "text": "" },
+    { "name": "OPENAI_API_TOKEN", "text": "" },
+    { "name": "ANTHROPIC_API_TOKEN", "text": "" },
     { "name": "AI_GATEWAY_AUTH_TOKEN", "text": "" }
   ],
 
@@ -78,10 +81,10 @@
     "logs": {
       "enabled": true,
       "head_sampling_rate": 1,
-      "invocation_logs": true
+      "invocation_logs": false
     },
     "traces": {
-      "enabled": true,
+      "enabled": false,
       "head_sampling_rate": 1
     }
   }

@@ -1,6 +1,7 @@
 // Using Cloudflare Gateway AI for storage via logs API
 import { deleteMessageLogs } from "./gateway_logs.js";
 import { indexConversationExchange } from "./vectorize.js";
+import { providers as providerRegistry, providerToken, recordRates } from "./quotas.js";
 import { normalizeCfModel } from "./models.js";
 
 type GroqResponseBody = {
@@ -105,10 +106,9 @@ function chatUserContent(message, image) {
   ];
 }
 
-// Workers AI vision call — tries each vision-capable model in order since
-// catalog availability varies; the requested chat model is ignored here.
-async function runWorkersAi(env, { model, message, maxTokens, image, runGateway }) {
-  const candidates = image ? VISION_WORKERS_MODELS : [model];
+// Only the default chain can substitute a vision model.
+async function runWorkersAi(env, { model, message, maxTokens, image, runGateway, exact = false }) {
+  const candidates = image && !exact ? VISION_WORKERS_MODELS : [model];
   let lastError = "";
   for (const m of candidates) {
     try {
@@ -166,10 +166,11 @@ async function fetchWebContext(query) {
   return `=== RÉSULTATS DE RECHERCHE WEB (sources à vérifier) ===\n${snippets.slice(0, 6).join("\n")}\n=== FIN RÉSULTATS ===`;
 }
 
-function responseError(body, status, fallback) {
-  const error = body?.error;
-  const message = typeof error === "string" ? error : error?.message || body?.message;
-  return message || fallback || `Provider request failed (${status})`;
+// A provider error may echo all or part of the credential.
+function providerFailure(kind, status) {
+  const title = status === 429 ? "Limite atteinte" : status === 402 ? "Crédits insuffisants" :
+    [401,403].includes(status) ? "Accès refusé" : "Requête refusée";
+  return {ok:false, error:`${title} · ${providerRegistry[kind].label} (${status})`};
 }
 
 function groqAssistantContent(body) {
@@ -192,14 +193,17 @@ function geminiAssistantContent(body) {
 // Ordered workspace providers — every failure falls through to the next one,
 // and Workers AI is the final fallback when all external providers fail.
 async function callGemini(env, { accountId, gatewayId, message, maxTokens, aigHeaders, model = GEMINI_MODEL, webSearch = false, image = null }) {
+  if (!/^[a-zA-Z0-9._-]+$/.test(model)) return {ok:false,error:"Identifiant Gemini invalide"};
+  const gateway = accountId && gatewayId;
+  const base = gateway ? `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/google-ai-studio` : "https://generativelanguage.googleapis.com";
   const response = await fetch(
-    `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/google-ai-studio/v1beta/models/${model}:generateContent`,
+    `${base}/v1beta/models/${model}:generateContent`,
     {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "x-goog-api-key": env.GEMINI_API_TOKEN,
-        ...aigHeaders,
+        "x-goog-api-key": providerToken(env,"gemini"),
+        ...(gateway ? aigHeaders : {}),
       },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: OUTPUT_INSTRUCTION }] },
@@ -216,9 +220,9 @@ async function callGemini(env, { accountId, gatewayId, message, maxTokens, aigHe
     }
   );
   const body: GeminiResponseBody | null = await response.json().catch(() => null);
+  await recordRates(env,"gemini",model,response,body);
   if (!response.ok) {
-    const detail = typeof body?.error === "string" ? body.error : body?.error?.message;
-    return { ok: false, error: detail || `Gemini request failed (${response.status})` };
+    return providerFailure("gemini", response.status);
   }
   const content = geminiAssistantContent(body);
   if (!content) {
@@ -230,19 +234,20 @@ async function callGemini(env, { accountId, gatewayId, message, maxTokens, aigHe
 
 async function callGroq(env, { accountId, gatewayId, actualModel, message, maxTokens, aigHeaders, groqModel: groqModelOverride = null, image = null }) {
   const mapped = groqModelOverride || GROQ_MODEL_MAP[actualModel] || actualModel;
-  const requested = GROQ_MODEL_ALIASES[mapped] || mapped;
+  const requested = groqModelOverride || GROQ_MODEL_ALIASES[mapped] || mapped;
   // Image inputs need a vision-capable Groq model — text models (gpt-oss…)
   // reject image_url parts, so reroute to Llama 4 Scout unless the caller
   // already picked a vision model.
-  const groqModel = image ? groqVisionModel(requested) : requested;
+  const groqModel = image && !groqModelOverride ? groqVisionModel(requested) : requested;
+  const gateway = accountId && gatewayId;
   const response = await fetch(
-    `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/groq/chat/completions`,
+    gateway ? `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/groq/chat/completions` : "https://api.groq.com/openai/v1/chat/completions",
     {
       method: "POST",
       headers: {
-        "Authorization": `Bearer ${env.GROQ_API_TOKEN}`,
+        "Authorization": `Bearer ${providerToken(env,"groq")}`,
         "Content-Type": "application/json",
-        ...aigHeaders,
+        ...(gateway ? aigHeaders : {}),
       },
       body: JSON.stringify({
         model: groqModel,
@@ -255,8 +260,9 @@ async function callGroq(env, { accountId, gatewayId, actualModel, message, maxTo
     }
   );
   const body: GroqResponseBody | null = await response.json().catch(() => null);
+  await recordRates(env,"groq",groqModel,response,body);
   if (!response.ok) {
-    return { ok: false, error: responseError(body, response.status, `Groq request failed (${response.status})`) };
+    return providerFailure("groq", response.status);
   }
   const content = groqAssistantContent(body);
   if (!content) {
@@ -292,7 +298,7 @@ async function logAssistantResponse(env, {
       messages: [{ role: "assistant", content: "ACK" }],
     }, gatewayMetadataWithId(assistantMetadata, gatewayId));
   } catch (error) {
-    console.error("Failed to log assistant response to AI Gateway:", error?.message || error);
+    console.error("Failed to log assistant response to AI Gateway");
   }
 }
 
@@ -307,7 +313,7 @@ async function indexConversation(env, options, {
     assistantContent,
     timestamp: new Date().toISOString(),
     gatewayId,
-  }).catch((error) => console.error("Vectorize indexing failed:", error?.message || error));
+  }).catch((error) => console.error("Vectorize indexing failed"));
   if (options?.ctx?.waitUntil) options.ctx.waitUntil(indexing);
   else await indexing;
 }
@@ -325,13 +331,13 @@ const SEARCH_INSTANCES = ["lumaris-subjects", "lumaris-learning", "lumaris-timet
 function normalizePlanOverride(raw) {
   const list = Array.isArray(raw?.providers) ? raw.providers : (Array.isArray(raw) ? raw : null);
   if (!list?.length) return null;
-  const providers = list.slice(0, 4).map((e) => ({
+  const providers = list.slice(0, 6).map((e) => ({
     provider: String(e?.provider || "").toLowerCase(),
-    model: String(e?.model || "").slice(0, 200),
+    model: typeof e?.model === "string" && e.model.length <= 200 ? e.model.trim() : "",
     use_search: e?.use_search === true,
     halt_on_error: e?.halt_on_error === true,
     enabled: e?.enabled !== false,
-  })).filter((e) => ["gemini", "groq", "workers"].includes(e.provider) && e.model);
+  })).filter((e) => Object.hasOwn(providerRegistry,e.provider) && e.model);
   return providers.length ? { providers } : null;
 }
 
@@ -385,22 +391,72 @@ function workersAiContent(response) {
   return "";
 }
 
+// Fixed provider paths keep credentials on their own upstream. When a
+// gateway is configured, preserve conversation metadata and account logging.
+async function callExternal(env, kind, model, args) {
+  const token = providerToken(env, kind);
+  if (!token) return {ok:false, error:providerRegistry[kind].label+" non configuré"};
+  const {accountId,gatewayId,aigHeaders,message,maxTokens,image} = args;
+  const gateway = accountId && gatewayId ? `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}` : "";
+  const headers: Record<string,string> = {"Content-Type":"application/json", ...(gateway ? aigHeaders : {})};
+  let url, payload;
+  if (kind === "anthropic") {
+    url = (gateway ? gateway+"/anthropic" : "https://api.anthropic.com")+"/v1/messages";
+    headers["x-api-key"] = token;
+    headers["anthropic-version"] = "2023-06-01";
+    const content = image ? [
+      {type:"image",source:{type:"base64",media_type:image.mime,data:image.data}},
+      {type:"text",text:message}
+    ] : message;
+    payload = {model, max_tokens:maxTokens, system:OUTPUT_INSTRUCTION, messages:[{role:"user",content}]};
+  } else {
+    headers.Authorization = "Bearer "+token;
+    if (kind === "openai") {
+      url = (gateway ? gateway+"/openai" : "https://api.openai.com/v1")+"/responses";
+      const input = image ? [{role:"user",content:[
+        {type:"input_text",text:message},
+        {type:"input_image",image_url:`data:${image.mime};base64,${image.data}`}
+      ]}] : message;
+      payload = {model, instructions:OUTPUT_INSTRUCTION, input, max_output_tokens:maxTokens, store:false};
+    } else {
+      url = (gateway ? gateway+"/openrouter" : "https://openrouter.ai/api/v1")+"/chat/completions";
+      payload = {model, max_tokens:maxTokens, messages:[
+        {role:"system",content:OUTPUT_INSTRUCTION},{role:"user",content:chatUserContent(message,image)}
+      ]};
+    }
+  }
+  const response = await fetch(url,{method:"POST",headers,body:JSON.stringify(payload)});
+  const body:any = await response.json().catch(()=>null);
+  await recordRates(env,kind,model,response,body);
+  if (!response.ok || body?.error) {
+    return providerFailure(kind, !response.ok ? response.status : Number(body.error.code) || 502);
+  }
+  const content = kind === "anthropic" ? body?.content?.filter(p=>p.type==="text").map(p=>p.text).join("\n")
+    : kind === "openai" ? body?.output?.flatMap(o=>o.content || []).filter(p=>p.type==="output_text").map(p=>p.text).join("\n")
+    : body?.choices?.[0]?.message?.content;
+  if (typeof content !== "string" || !content.trim()) return {ok:false,error:"Réponse vide du fournisseur."};
+  return {ok:true, model, content:content.trim(), raw:body};
+}
+
 async function callPlannedProvider(env, entry, ctxArgs) {
   const { accountId, gatewayId, maxTokens, aigHeaders, actualModel } = ctxArgs;
   const kind = String(entry?.provider || "").toLowerCase();
+  if (["openai","anthropic","openrouter"].includes(kind)) {
+    return callExternal(env,kind,entry.model,ctxArgs);
+  }
   if (kind === "gemini") {
-    if (!env.GEMINI_API_TOKEN) return { ok: false, error: "GEMINI_API_TOKEN not configured" };
+    if (!providerToken(env,"gemini")) return { ok: false, error: "GEMINI_API_TOKEN not configured" };
     return await callGemini(env, { accountId, gatewayId, message: ctxArgs.message, maxTokens, aigHeaders, model: entry.model, webSearch: !!ctxArgs.webSearch, image: ctxArgs.image });
   }
   if (kind === "groq") {
-    if (!env.GROQ_API_TOKEN) return { ok: false, error: "GROQ_API_TOKEN not configured" };
+    if (!providerToken(env,"groq")) return { ok: false, error: "GROQ_API_TOKEN not configured" };
     return await callGroq(env, { accountId, gatewayId, actualModel, message: ctxArgs.message, maxTokens, aigHeaders, groqModel: entry.model, image: ctxArgs.image });
   }
   if (kind === "workers" || kind === "workers_ai" || kind === "workers-ai") {
     if (!env.AI) return { ok: false, error: "Workers AI binding not configured" };
     const model = normalizeCfModel(entry.model || actualModel);
     return await runWorkersAi(env, {
-      model, message: ctxArgs.message, maxTokens, image: ctxArgs.image, runGateway: ctxArgs.runGateway,
+      model, message: ctxArgs.message, maxTokens, image: ctxArgs.image, runGateway: ctxArgs.runGateway, exact: true,
     });
   }
   return { ok: false, error: `Unknown provider '${entry?.provider}'` };
@@ -413,7 +469,8 @@ async function runProviderPlan(env, plan, shared) {
   const aigHeaders = {};
   if (env.AI_GATEWAY_AUTH_TOKEN) aigHeaders["cf-aig-authorization"] = `Bearer ${env.AI_GATEWAY_AUTH_TOKEN}`;
   const messageMetadata = runGateway?.gateway?.metadata;
-  if (messageMetadata) aigHeaders["cf-aig-metadata"] = JSON.stringify(messageMetadata);
+  if (messageMetadata) aigHeaders["cf-aig-metadata"] = JSON.stringify(messageMetadata).replace(/[^\x20-\x7e]/g,
+    c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
 
   // Web-search mode: the instruction goes to every provider; real results are
   // fetched once (lazily) for providers without native grounding.
@@ -474,12 +531,12 @@ async function runProviderPlan(env, plan, shared) {
       return result;
     }
     errors.push(`${entry.provider}: ${attempt?.error || "failed"}`);
-    console.warn(`Planned provider ${entry.provider} failed: ${attempt?.error} — ${entry?.halt_on_error ? "halting" : "trying next"}.`);
-    if (conversationId && gatewayMetadataFn) {
+    console.warn("Provider request failed");
+    if (conversationId && gatewayMetadataFn && accountId && gatewayId && env.AI_CF_API_TOKEN) {
       try { await deleteMessageLogs(env, conversationId, message, "user"); } catch { /* best-effort */ }
     }
     if (entry?.halt_on_error) {
-      return { ok: false, error: `Provider ${entry.provider} failed and is set to block: ${attempt?.error}`, provider: entry.provider };
+      return { ok: false, error: attempt?.error || "Échec de la requête IA.", provider: entry.provider };
     }
   }
   return { ok: false, error: `All configured AI providers failed. ${errors.join(" | ")}`.trim() };
@@ -515,6 +572,7 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
     );
     conversationId = gatewayMetadata?.gateway?.metadata?.conversationId || conversationId;
   }
+  if (gatewayMetadata?.gateway?.metadata) gatewayMetadata.gateway.metadata.model = actualModel;
   const runGateway = gatewayMetadataWithId(gatewayMetadata, options?.gatewayId);
 
   // Caller-requested web-search mode (web_search): spelling | quick | deep |
@@ -539,6 +597,7 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
   // When present it replaces the default Gemini → Groq → Workers AI chain.
   // A caller-supplied plan override (e.g. LumaQuiz grader choice) wins over it.
   const overridePlan = normalizePlanOverride(options?.plan);
+  if (options?.plan && !overridePlan) return { ok:false, error:"Plan de modèles invalide." };
   const contextPlan = overridePlan || await loadContextPlan(env, options);
   if (contextPlan) {
     return await runProviderPlan(env, contextPlan, {
@@ -557,11 +616,12 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
       aigHeaders["cf-aig-authorization"] = `Bearer ${env.AI_GATEWAY_AUTH_TOKEN}`;
     }
     const messageMetadata = runGateway?.gateway?.metadata;
-    if (messageMetadata) aigHeaders["cf-aig-metadata"] = JSON.stringify(messageMetadata);
+    if (messageMetadata) aigHeaders["cf-aig-metadata"] = JSON.stringify(messageMetadata).replace(/[^\x20-\x7e]/g,
+    c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
 
     const maxTokens = options.maxTokens || 512;
     const providers = [];
-    if (env.GEMINI_API_TOKEN) {
+    if (providerToken(env,"gemini")) {
       providers.push({
         name: "Gemini",
         call: async () => callGemini(env, {
@@ -571,7 +631,7 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
     } else {
       console.warn("GEMINI_API_TOKEN is not configured; skipping Gemini for this workspace request.");
     }
-    if (env.GROQ_API_TOKEN) {
+    if (providerToken(env,"groq")) {
       providers.push({
         name: "Groq",
         call: async () => callGroq(env, {
@@ -617,12 +677,12 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
         });
         return result;
       }
-      console.warn(`${provider.name} failed: ${attempt.error} — trying next provider.`);
+      console.warn("Provider request failed");
       if (conversationId && gatewayMetadataFn) {
         try {
           await deleteMessageLogs(env, conversationId, message, "user");
         } catch (error) {
-          console.error(`Failed to remove the rejected ${provider.name} Gateway log:`, error?.message || error);
+          console.error("Provider request failed");
         }
       }
     }
@@ -683,7 +743,7 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
             const base64 = btoa(binary);
             content = `data:image/png;base64,${base64}`;
           } catch (error) {
-            console.error("Error converting image to base64:", error);
+            console.error("Error converting image to base64");
             content = JSON.stringify({ error: "Failed to convert image" });
           }
         } else if (response?.image || response?.data?.[0]?.url) {
@@ -742,7 +802,7 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
 
       return result;
     } catch (error) {
-      console.error("Cloudflare AI error:", error);
+      console.error("Cloudflare AI error");
       
       // Remove the user prompt log when the model call fails — the gateway
       // already recorded it, so delete the actual entry instead of tombstoning.
@@ -750,7 +810,7 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
         try {
           await deleteMessageLogs(env, conversationId, message, "user");
         } catch (deleteError) {
-          console.error("Failed to delete failed-message log:", deleteError);
+          console.error("Failed to delete failed-message log");
         }
       }
       
@@ -759,7 +819,5 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
     }
   }
 
-  // Fallback: mocked response
-  const fallbackResult = { ok: true, model: actualModel, response: `Mock response for model=${actualModel} prompt=${message}` };
-  return fallbackResult;
+  return { ok:false, error:"Workers AI non configuré." };
 }
