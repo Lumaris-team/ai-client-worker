@@ -1,175 +1,132 @@
-// Live model catalogs for the three workspace AI providers + a small
-// metadata layer (cost / quality, one or two phrases each) used by the
-// settings UI. Lists are fetched from the providers' own APIs on every
-// call so the picker always reflects what is actually available.
-//
-//   GET /models?provider=gemini|groq|workers
-//   → { ok, provider, models: [{ id, label, description, cost, quality }] }
+import { catalogLimits, providerToken, providers } from "./quotas.js";
 
-const CLOUDFLARE_API = "https://api.cloudflare.com/client/v4";
-
-// Cost/quality hints for the models we know. Unknown models get a generic
-// description derived from their name — the live list stays authoritative.
-const MODEL_INFO: Record<string, { cost?: string; quality?: string; description?: string }> = {
-  // --- Gemini ---
-  "gemini-2.5-pro": { cost: "cher", quality: "qualité maximale, raisonnement avancé", description: "Le plus capable des Gemini — réservé aux tâches complexes." },
-  "gemini-2.5-flash": { cost: "modéré", quality: "très bonne qualité, rapide", description: "Équilibre qualité/vitesse — bon choix par défaut." },
-  "gemini-2.5-flash-lite": { cost: "peu coûteux", quality: "bonne qualité, très rapide", description: "Version allégée — rapide et économique." },
-  "gemini-3.1-flash-lite": { cost: "peu coûteux", quality: "bonne qualité, très rapide", description: "Génération flash-lite la plus récente." },
-  "gemini-3-pro": { cost: "cher", quality: "qualité maximale", description: "Haut de gamme Gemini." },
-  "gemini-3-flash": { cost: "modéré", quality: "très bonne qualité, rapide", description: "Nouveau flash Gemini 3." },
-  // --- Groq ---
-  "llama-3.3-70b-versatile": { cost: "peu coûteux", quality: "excellente, rapide", description: "Llama 70B — très bon en français, latence minimale." },
-  "openai/gpt-oss-120b": { cost: "peu coûteux", quality: "très bonne", description: "GPT-OSS 120B open-weight via Groq." },
-  "openai/gpt-oss-20b": { cost: "très peu coûteux", quality: "correcte", description: "Petit modèle OSS — rapide et économique." },
-  "meta-llama/llama-4-scout-17b-16e-instruct": { cost: "peu coûteux", quality: "très bonne", description: "Llama 4 Scout — multimodal léger." },
-  "qwen/qwen3-32b": { cost: "peu coûteux", quality: "très bonne", description: "Qwen3 32B — bon raisonnement." },
-  "moonshotai/kimi-k2-instruct": { cost: "modéré", quality: "excellente", description: "Kimi K2 — très performant en code et texte long." },
-  "whisper-large-v3": { cost: "peu coûteux", quality: "excellente (audio)", description: "Transcription audio — pas un modèle de chat." },
-  // --- Workers AI ---
-  "@cf/meta/llama-3.3-70b-instruct-fp8-fastest": { cost: "inclus", quality: "très bonne", description: "Llama 70B fp8 — rapide et sans coût par requête." },
-  "@cf/meta/llama-3.2-3b-instruct": { cost: "inclus", quality: "correcte", description: "Petit modèle — quasi gratuit, utilisé pour les logs." },
-  "@cf/meta/llama-3.1-8b-instruct": { cost: "inclus", quality: "correcte", description: "8B instruct — bon rapport coût/usage." },
-  "@cf/openai/gpt-oss-120b": { cost: "inclus", quality: "très bonne", description: "GPT-OSS 120B hébergé chez Cloudflare." },
-  "@cf/qwen/qwen2.5-coder-32b-instruct": { cost: "inclus", quality: "excellente (code)", description: "Spécialisé code — utile pour les exercices." },
-  "@cf/qwen/qwq-32b": { cost: "inclus", quality: "très bonne (raisonnement)", description: "Modèle de raisonnement QwQ." },
-  "@cf/mistralai/mistral-small-3.1-24b-instruct": { cost: "inclus", quality: "très bonne", description: "Mistral Small — compact et rapide." },
-  "@cf/deepseek-ai/deepseek-r1-distill-qwen-32b": { cost: "inclus", quality: "très bonne (raisonnement)", description: "DeepSeek R1 distillé — chaîne de pensée." },
-};
-
-function infoFor(id: string) {
-  const key = Object.keys(MODEL_INFO).find((k) => id === k || id.endsWith(k) || id.includes(k.replace(/^@cf\//, "")));
-  return key ? MODEL_INFO[key] : {};
-}
-
-function describe(id: string, info: any) {
-  if (info?.description) return info.description;
-  const name = id.split("/").pop() || id;
-  return `Modèle ${name} — disponible via l'API du provider.`;
-}
-
-function gatewayBase(env) {
-  const accountId = env.CLOUDFLARE_ACCOUNT_ID;
-  const gatewayId = env.AI_GATEWAY_WORKSPACE || env.AI_GATEWAY_CHAT || env.GATEWAY_ID;
-  return accountId && gatewayId
-    ? `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}`
-    : null;
-}
-
-async function aigHeaders(env) {
-  const h: Record<string, string> = {};
-  if (env.AI_GATEWAY_AUTH_TOKEN) h["cf-aig-authorization"] = `Bearer ${env.AI_GATEWAY_AUTH_TOKEN}`;
-  return h;
-}
-
-async function listGemini(env) {
-  const base = gatewayBase(env);
-  if (!base || !env.GEMINI_API_TOKEN) return { ok: false, error: "Gemini non configuré" };
-  const res = await fetch(`${base}/google-ai-studio/v1beta/models?pageSize=100`, {
-    headers: { "x-goog-api-key": env.GEMINI_API_TOKEN, ...(await aigHeaders(env)) },
-  });
-  const body: any = await res.json().catch(() => ({}));
-  if (!res.ok) return { ok: false, error: body?.error?.message || `Gemini models failed (${res.status})` };
-  const models = (body?.models || [])
-    .filter((m: any) => (m.supportedGenerationMethods || []).includes("generateContent"))
-    .map((m: any) => {
-      const id = String(m.name || "").replace(/^models\//, "");
-      const info = infoFor(id);
-      return { id, label: m.displayName || id, description: describe(id, info), cost: info.cost || "", quality: info.quality || "" };
-    })
-    .filter((m: any) => m.id);
-  return { ok: true, provider: "gemini", models };
-}
-
-async function listGroq(env) {
-  if (!env.GROQ_API_TOKEN) return { ok: false, error: "Groq non configuré" };
-  const res = await fetch("https://api.groq.com/openai/v1/models", {
-    headers: { Authorization: `Bearer ${env.GROQ_API_TOKEN}` },
-  });
-  const body: any = await res.json().catch(() => ({}));
-  if (!res.ok) return { ok: false, error: body?.error?.message || `Groq models failed (${res.status})` };
-  const skip = /whisper|guard|safety|orpheus|canopy|prompt-guard/i;
-  const models = (body?.data || [])
-    .map((m: any) => m.id)
-    .filter((id: string) => id && !skip.test(id))
-    .map((id: string) => {
-      const info = infoFor(id);
-      return { id, label: id, description: describe(id, info), cost: info.cost || "", quality: info.quality || "" };
-    });
-  return { ok: true, provider: "groq", models };
-}
-
-// Workers AI model ids always start with a single "@cf/" — the catalog API
-// sometimes returns names already prefixed, so collapse any repeats.
 export function normalizeCfModel(id: unknown): string {
   return String(id || "").trim().replace(/^(@cf\/)+/, "@cf/");
 }
 
-// Text/chat models only — the catalog also lists embeddings, image, audio
-// and reranker tasks that cannot answer a chat prompt.
-const CF_CHAT_TASK = /text-generation|conversational|chat|summarization|question-answering|translation|text-to-text/i;
-const CF_NAME_HINT = /llama|qwen|mistral|gemma|deepseek|gpt-oss|phi|command|hermes|yi|granite|smollm|lfm|arctic|exaone/i;
-const CF_NON_CHAT = /embed|rerank|whisper|stable-diffusion|flux|sound|tts|asr|guard|moderation|bge|e5|bge-m3/i;
-
-async function listWorkersAI(env) {
-  if (!env.AI) return { ok: false, error: "Workers AI non configuré" };
-  // Live catalog via the account API when a token is available.
-  if (env.CLOUDFLARE_API_TOKEN && env.CLOUDFLARE_ACCOUNT_ID) {
-    try {
-      const res = await fetch(
-        `${CLOUDFLARE_API}/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/ai/models/search?per_page=100`,
-        { headers: { Authorization: `Bearer ${env.CLOUDFLARE_API_TOKEN}` } }
-      );
-      const body: any = await res.json().catch(() => ({}));
-      const items = body?.result?.items || body?.result || [];
-      if (res.ok && Array.isArray(items) && items.length) {
-        const seen = new Set<string>();
-        const models = items
-          .map((m: any) => {
-            const raw = String(m?.name || "").replace(/^@cf\//, "");
-            if (!raw || CF_NON_CHAT.test(raw)) return null;
-            const taskName = typeof m?.task === "string" ? m.task : (m?.task?.name || "");
-            // When the API exposes the task, trust it; otherwise fall back to
-            // the model-name heuristic so only chat-capable models are listed.
-            if (taskName ? !CF_CHAT_TASK.test(taskName) : !CF_NAME_HINT.test(raw)) return null;
-            const id = normalizeCfModel(raw);
-            if (seen.has(id)) return null;
-            seen.add(id);
-            const info = infoFor(id);
-            const apiDesc = typeof m?.description === "string" ? m.description.slice(0, 140) : "";
-            return {
-              id,
-              label: raw,
-              description: info.description || apiDesc || describe(id, info),
-              cost: "inclus",
-              quality: info.quality || "",
-            };
-          })
-          .filter(Boolean);
-        if (models.length) return { ok: true, provider: "workers", models };
-        return { ok: false, error: "Catalogue Workers AI vide" };
-      }
-      return { ok: false, error: body?.errors?.[0]?.message || `Workers AI models failed (${res.status})` };
-    } catch (err: any) {
-      return { ok: false, error: err?.message || "Workers AI models failed" };
-    }
-  }
-  // Pas de liste de repli : sans catalogue live, aucun modèle n'est proposé.
-  return { ok: false, error: "Catalogue Workers AI indisponible (CLOUDFLARE_API_TOKEN absent)" };
+// Prefix only when crossing the unified chat API. Workspace plans already
+// carry a provider field, and keep the original ID returned by the API.
+export function chatId(provider, id) {
+  return provider === "workers" ? id : provider + ":" + id;
+}
+export function splitChatId(id) {
+  const match = /^(openai|openrouter|anthropic|groq|gemini):(.+)$/.exec(id);
+  return match ? {provider:match[1], model:match[2]} : null;
 }
 
-const PROVIDER_BLURBS: Record<string, string> = {
-  gemini: "Google Gemini via AI Gateway — modèles frontier, excellents en français et en rédaction.",
-  groq: "Groq — inference ultra-rapide des meilleurs modèles ouverts (Llama, Qwen, Kimi…).",
-  workers: "Workers AI — modèles hébergés par Cloudflare, inclus sans coût par requête.",
-};
+function modelInfo(provider, m, includeImages) {
+  let id = String(m?.id || "").trim();
+  let label = m?.display_name || id;
+  let type = "text-generation";
+  if (m?.active === false || m?.deprecated === true) return null;
+  switch (provider) {
+    case "workers": {
+      id = normalizeCfModel(m?.name);
+      if (!id.startsWith("@")) id = "@cf/" + id;
+      label = id.replace(/^@cf\//,"");
+      const task = String(m?.task?.name || m?.task || m?.type || "").toLowerCase().replaceAll(" ","-");
+      if (!label || /deprecated|no longer available/i.test(m.description || "") ||
+          /embed|rerank|whisper|guard|moderation|lora|adapter|safety/i.test(id)) return null;
+      if (/text-to-image|image-generation/.test(task) || (!task && /flux|stable-diffusion/i.test(id))) {
+        if (!includeImages) return null;
+        type = "text-to-image";
+      } else if (task ? !/text-generation|conversational|chat|text-to-text|question-answering|summarization/.test(task)
+        : !/llama|qwen|mistral|gemma|deepseek|gpt|phi|command|hermes|granite|lfm|arctic|exaone/i.test(id)) return null;
+      break;
+    }
+    case "gemini":
+      if (!m?.supportedGenerationMethods?.includes("generateContent")) return null;
+      id = String(m.name || "").replace(/^models\//,"");
+      if (/tts|image-generation|native-audio/.test(id)) return null;
+      label = m.displayName || id;
+      break;
+    case "groq":
+      if (/whisper|guard|safety|orpheus|canopy|tts/i.test(id)) return null;
+      break;
+    case "anthropic":
+      if (m.type && m.type !== "model") return null;
+      break;
+    case "openai":
+      // /v1/models also advertises transcription, embedding and realtime APIs.
+      if (!/^(?:ft:)?(?:gpt-|chatgpt-|o\d)/.test(id) ||
+        /audio|realtime|image|transcribe|tts|embedding|instruct|search-preview|deep-research|moderation/.test(id)) return null;
+      break;
+    case "openrouter":
+      if (m.architecture?.output_modalities && !m.architecture.output_modalities.includes("text")) return null;
+      if (m.architecture?.input_modalities && !m.architecture.input_modalities.includes("text")) return null;
+      label = m.name || id;
+      break;
+  }
+  if (!id || id.length > 200) return null;
+  return {id, label:String(label), provider, type, description:String(m.description || "").slice(0,200),
+    ...catalogLimits(m)};
+}
 
-export async function listModels(env, provider) {
-  const p = String(provider || "").toLowerCase();
-  let res: any;
-  if (p === "gemini") res = await listGemini(env);
-  else if (p === "groq") res = await listGroq(env);
-  else if (p === "workers" || p === "workers_ai" || p === "workers-ai") res = await listWorkersAI(env);
-  else return { ok: false, error: "unknown provider" };
-  return { ...res, blurb: PROVIDER_BLURBS[p === "workers_ai" || p === "workers-ai" ? "workers" : p] || "" };
+async function catalog(env, provider, includeImages) {
+  const key = providerToken(env,provider);
+  if (!key || (provider === "workers" && (!env.AI || !env.CLOUDFLARE_ACCOUNT_ID))) {
+    return {ok:false, provider, error:providers[provider].label+" non configuré", models:[]};
+  }
+  const urls = {
+    workers:"https://api.cloudflare.com/client/v4/accounts/"+env.CLOUDFLARE_ACCOUNT_ID+"/ai/models/search?per_page=100",
+    gemini:"https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
+    groq:"https://api.groq.com/openai/v1/models",
+    anthropic:"https://api.anthropic.com/v1/models?limit=100",
+    openai:"https://api.openai.com/v1/models",
+    openrouter:"https://openrouter.ai/api/v1/models/user",
+  };
+  const url = new URL(urls[provider]);
+  const headers: Record<string,string> = provider === "anthropic" ? {"x-api-key":key,"anthropic-version":"2023-06-01"}
+    : provider === "gemini" ? {"x-goog-api-key":key} : {Authorization:"Bearer "+key};
+  const seen = new Map();
+  const signal = AbortSignal.timeout(9000);
+  for (let page=1; page<=20; page++) {
+    const response = await fetch(url.toString(), {headers, signal});
+    if (!response.ok) throw new Error(String(response.status));
+    const data:any = await response.json();
+    const rows = provider === "workers" ? data.result?.items ?? data.result :
+      provider === "gemini" ? data.models : data.data;
+    if (!Array.isArray(rows) || data.success === false) throw new Error("format");
+    for (const row of rows) {
+      const item = row && modelInfo(provider,row,includeImages);
+      if (item) seen.set(item.id,item);
+    }
+    if (!rows.length) break;
+    if (provider === "workers" && page < data.result_info?.total_pages) url.searchParams.set("page",String(page+1));
+    else if (provider === "gemini" && data.nextPageToken) url.searchParams.set("pageToken",data.nextPageToken);
+    else if (data.has_more && data.last_id) url.searchParams.set(provider === "anthropic" ? "after_id" : "after",data.last_id);
+    else break;
+  }
+  return {ok:true,provider,models:[...seen.values()]};
+}
+
+export async function listModels(env, name, includeImages = false) {
+  const provider = String(name || "").toLowerCase().replace(/^workers[-_]ai$/,"workers");
+  if (!Object.hasOwn(providers,provider)) return {ok:false,provider,error:"Fournisseur inconnu",models:[]};
+  try {
+    return await catalog(env,provider,includeImages);
+  } catch (error) {
+    const status = /^\d{3}$/.test(error.message) ? " (HTTP "+error.message+")" : "";
+    return {ok:false,provider,error:"Catalogue "+providers[provider].label+" indisponible"+status,models:[]};
+  }
+}
+
+export async function chatCatalog(env, categories) {
+  const categorizedModels = Object.fromEntries(categories.map(k=>[k,[]]));
+  const availableModels = [];
+  const catalogs = await Promise.all(Object.keys(providers).map(p=>listModels(env,p,true)));
+  const errors = {};
+  for (const catalog of catalogs) {
+    const provider = catalog.provider;
+    if (!catalog.ok) { errors[provider] = catalog.error; continue; }
+    for (const model of catalog.models) {
+      const id = chatId(provider,model.id);
+      const item = {id, model:id, nativeId:model.id, provider, brand:providers[provider].label,
+        name:model.label, type:model.type, limits:model.limits, limitSummary:model.limitSummary};
+      const groups = model.type === "text-to-image" ? ["pictures"] : ["basic","reasonning","search_web"];
+      for (const group of groups) categorizedModels[group].push(item);
+      availableModels.push({...item,categories:groups});
+    }
+  }
+  return {categories,availableModels,categorizedModels,errors};
 }

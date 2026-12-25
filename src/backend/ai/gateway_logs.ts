@@ -30,13 +30,13 @@ export async function getDeletedConversations(env) {
         .all();
       return (results || []).map((row) => row.conversation_id);
     } catch (error) {
-      console.error("Failed to get deleted conversations from D1:", error);
+      console.error("Failed to get deleted conversations from D1");
     }
   }
   try {
     return await kvDeletedList(env);
   } catch (error) {
-    console.error("Failed to get deleted conversations:", error);
+    console.error("Failed to get deleted conversations");
     return [];
   }
 }
@@ -61,22 +61,25 @@ function logEntryId(log) {
 // single role/content pair). Scans every configured gateway, all pages.
 async function findConversationLogIds(env, { conversationId, role, content }: any = {}) {
   const matches = [];
-  const perPage = 100;
+  const perPage = 50;
+  if (!gatewayIds(env).length) throw new Error("history_unavailable");
   for (const gatewayId of gatewayIds(env)) {
     let page = 1;
     let hasMore = true;
     while (hasMore) {
-      const { logs, hasMore: pageHasMore } = await fetchGatewayLogs(env, { limit: perPage, page, gatewayId });
+      const { logs, error, hasMore: pageHasMore } = await fetchGatewayLogs(env, { limit: perPage, page, gatewayId });
+      if (error) throw new Error("history_unavailable");
       for (const log of logs || []) {
         const metadata = parseLogMetadata(log);
         if (metadata.conversationId !== conversationId) continue;
         if (role && metadata.messageRole !== role) continue;
         if (content != null && metadata.messageContent !== content) continue;
         const id = logEntryId(log);
-        if (id != null) matches.push({ gatewayId, id: String(id) });
+        if (!id) throw new Error("history_incomplete");
+        matches.push({ gatewayId, id: String(id) });
       }
       if (!pageHasMore || !logs || logs.length === 0) break;
-      if (page >= 500) break; // Safety limit
+      if (page >= 500) throw new Error("history_incomplete");
       page++;
     }
   }
@@ -86,7 +89,7 @@ async function findConversationLogIds(env, { conversationId, role, content }: an
 // Hard-delete gateway log entries by id, chunked per gateway.
 async function deleteLogsById(env, gatewayId, ids) {
   const accountId = env.CLOUDFLARE_ACCOUNT_ID;
-  const apiToken = env.CLOUDFLARE_API_TOKEN;
+  const apiToken = env.AI_CF_API_TOKEN;
   if (!accountId || !apiToken || !ids.length) return 0;
   let deleted = 0;
   for (let i = 0; i < ids.length; i += 200) {
@@ -99,9 +102,8 @@ async function deleteLogsById(env, gatewayId, ids) {
       headers: { "Authorization": `Bearer ${apiToken}` },
     });
     const data: any = await response.json().catch(() => ({}));
-    if (!response.ok || data?.success === false) {
-      console.error(`Failed to delete ${chunk.length} AI gateway logs on ${gatewayId}:`, data?.errors || response.status);
-      continue;
+    if (!response.ok || data?.success !== true) {
+      throw new Error("history_delete_unconfirmed");
     }
     deleted += chunk.length;
   }
@@ -155,7 +157,7 @@ function gatewayIds(env) {
 export async function fetchGatewayLogs(env, options: any = {}) {
   const { limit = 50, page = 1, metadataFilters = [], gatewayId: requestedGateway } = options;
   const accountId = env.CLOUDFLARE_ACCOUNT_ID;
-  const apiToken = env.CLOUDFLARE_API_TOKEN;
+  const apiToken = env.AI_CF_API_TOKEN;
   const gatewayId = requestedGateway || env.AI_GATEWAY_CHAT || env.GATEWAY_ID || env.AI_GATEWAY_WORKSPACE;
   
   if (!accountId || !apiToken || !gatewayId) {
@@ -182,8 +184,7 @@ export async function fetchGatewayLogs(env, options: any = {}) {
     });
     
     if (!response.ok) {
-      const errorText = await response.text();
-      return { logs: [], error: errorText, hasMore: false };
+      return { logs: [], error: "history_unavailable", hasMore: false };
     }
     
     const data: any = await response.json();
@@ -200,7 +201,7 @@ export async function fetchGatewayLogs(env, options: any = {}) {
     
     return { logs: chronologicalLogs, error: null, hasMore };
   } catch (error) {
-    return { logs: [], error: error.message, hasMore: false };
+    return { logs: [], error: "history_unavailable", hasMore: false };
   }
 }
 
@@ -377,6 +378,7 @@ export async function getConversationMessages(env, conversationId, limit = 100, 
     
     return {
       role: metadata.messageRole,
+      model: metadata.model,
       content: metadata.messageContent,
       timestamp: metadata.timestamp || log.created_at || log.timestamp
     };
