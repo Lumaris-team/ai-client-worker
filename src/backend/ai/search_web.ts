@@ -10,7 +10,8 @@ export async function search_web(env, model, body: any = {}) {
 		...body?.options,
 		conversationId: body?.conversationId || null,
 		conversationName: body?.conversationName || null,
-		titleGenerationModel: body?.titleGenerationModel || null
+		titleGenerationModel: body?.titleGenerationModel || null,
+		userId: body?.userId || null
 	};
 	
 	const result: any = await callModel(env, model, prompt, options, getGatewayMetadata);

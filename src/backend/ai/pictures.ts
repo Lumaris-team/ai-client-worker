@@ -11,7 +11,8 @@ export async function pictures(env, model, body: any = {}) {
 		isImageModel: true,
 		conversationId: body?.conversationId || null,
 		conversationName: body?.conversationName || null,
-		titleGenerationModel: body?.titleGenerationModel || null
+		titleGenerationModel: body?.titleGenerationModel || null,
+		userId: body?.userId || null
 	};
 	
 	const result: any = await callModel(env, model, prompt, options, getGatewayMetadata);

@@ -79,6 +79,37 @@ export async function searchConversationVectors(env, { vector, topK = 10, filter
   return { matches: result?.matches || [] };
 }
 
+// Supprime les vecteurs d'une conversation à partir d'un instant donné
+// (ISO) — utilisé par la troncature après édition d'un prompt.
+export async function deleteConversationVectorsFrom(env, conversationId, sinceIso) {
+  if (!env.VECTORIZE || !env.AI || !conversationId || !sinceIso) return { deleted: 0 };
+  const filter = {
+    conversationId: { $eq: String(conversationId) },
+    timestamp: { $gte: String(sinceIso) },
+  };
+  const [vector] = await embedTexts(env, [String(conversationId)]);
+  if (!Array.isArray(vector) || !vector.length) throw new Error("index_unavailable");
+  const deleted = new Set<string>();
+  for (let round = 0; round < 20; round++) {
+    const { matches } = await env.VECTORIZE.query(vector, { topK: 50, returnMetadata: "all", filter });
+    if (!Array.isArray(matches)) throw new Error("index_unavailable");
+    const ids = [];
+    for (const match of matches) {
+      const ts = match.metadata?.timestamp;
+      if (!match.id || match.metadata?.conversationId !== String(conversationId) ||
+          (ts && String(ts) < String(sinceIso))) continue;
+      if (!deleted.has(match.id)) ids.push(match.id);
+    }
+    if (ids.length) {
+      await env.VECTORIZE.deleteByIds(ids);
+      for (const id of ids) deleted.add(id);
+    }
+    if (matches.length < 50) return { deleted: deleted.size };
+    if (!ids.length) break;
+  }
+  throw new Error("index_pending");
+}
+
 // Remove every vector belonging to a conversation. Vectorize only deletes by
 // id, so we query with a metadata filter (any embedding works — the filter
 // restricts the candidate set) then deleteByIds in batches.

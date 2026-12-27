@@ -21,6 +21,7 @@ import { callModel } from "./backend/ai/core.js";
 import { getGatewayMetadata } from "./backend/ai/gateway_metadata.js";
 import { enrichHomework, updateHomeworkTask } from "./backend/ai/enrich_homework.js";
 import { listModels } from "./backend/ai/models.js";
+import { logInfo, logError, errMsg } from "./log.js";
 
 const JSON_HEADERS = { "Content-Type": "application/json", "Cache-Control":"no-store" };
 
@@ -30,10 +31,8 @@ function resolveGatewayId(env, gateway) {
   return gateway; // explicit gateway id
 }
 
-export default {
-  async fetch(request, env, ctx) {
+async function handle(request, env, ctx) {
     const url = new URL(request.url);
-    if (url.origin !== "https://ai.internal") return new Response(null, {status:404});
     const path = url.pathname.replace(/^\/+/, "");
     const method = request.method;
 
@@ -183,7 +182,26 @@ export default {
       const result = await AIfunction(env, subpath, method, request.headers, body, request, ctx);
       return Response.json(result, { headers: JSON_HEADERS });
     } catch (e) {
-      console.error("AI request failed");
+      logError("ai.request.error", { path, method, error: errMsg(e) });
+      return Response.json(
+        { error: "service_unavailable" },
+        { status: 500, headers: JSON_HEADERS }
+      );
+    }
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (url.origin !== "https://ai.internal") return new Response(null, {status:404});
+    const t0 = Date.now();
+    const path = url.pathname.replace(/^\/+/, "") + url.search;
+    try {
+      const res = await handle(request, env, ctx);
+      logInfo("http.request", { method: request.method, path, status: res.status, ms: Date.now() - t0 });
+      return res;
+    } catch (e) {
+      logError("http.request.failed", { method: request.method, path, error: errMsg(e), ms: Date.now() - t0 });
       return Response.json(
         { error: "service_unavailable" },
         { status: 500, headers: JSON_HEADERS }

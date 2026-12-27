@@ -1,8 +1,9 @@
 // Using Cloudflare Gateway AI for storage via logs API
-import { deleteMessageLogs } from "./gateway_logs.js";
+import { deleteMessageLogs, getConversationTail } from "./gateway_logs.js";
 import { indexConversationExchange } from "./vectorize.js";
 import { providers as providerRegistry, providerToken, recordRates } from "./quotas.js";
 import { normalizeCfModel } from "./models.js";
+import { logWarn, logError, errMsg } from "../../log.js";
 
 type GroqResponseBody = {
   choices?: Array<{
@@ -282,7 +283,7 @@ function gatewayMetadataWithId(metadata, gatewayId) {
 }
 
 async function logAssistantResponse(env, {
-  gatewayMetadataFn, conversationId, gatewayMetadata, content, gatewayId,
+  gatewayMetadataFn, conversationId, gatewayMetadata, content, gatewayId, userId,
 }) {
   if (!env.AI || !conversationId || typeof gatewayMetadataFn !== "function") return;
   try {
@@ -292,13 +293,14 @@ async function logAssistantResponse(env, {
       : new Date().toISOString();
     const conversationName = gatewayMetadata?.gateway?.metadata?.conversationName || null;
     const assistantMetadata = await gatewayMetadataFn(
-      env, conversationId, conversationName, content, "assistant", null, assistantTimestamp
+      env, conversationId, conversationName, content, "assistant", null, assistantTimestamp, null,
+      { userId: userId || null }
     );
     await env.AI.run("@cf/meta/llama-3.2-3b-instruct", {
       messages: [{ role: "assistant", content: "ACK" }],
     }, gatewayMetadataWithId(assistantMetadata, gatewayId));
   } catch (error) {
-    console.error("Failed to log assistant response to AI Gateway");
+    logWarn("ai.gateway.assistant_log_failed", { conversationId, error: errMsg(error) });
   }
 }
 
@@ -313,7 +315,7 @@ async function indexConversation(env, options, {
     assistantContent,
     timestamp: new Date().toISOString(),
     gatewayId,
-  }).catch((error) => console.error("Vectorize indexing failed"));
+  }).catch((error) => logWarn("ai.vectorize.index_failed", { conversationId, error: errMsg(error) }));
   if (options?.ctx?.waitUntil) options.ctx.waitUntil(indexing);
   else await indexing;
 }
@@ -462,8 +464,39 @@ async function callPlannedProvider(env, entry, ctxArgs) {
   return { ok: false, error: `Unknown provider '${entry?.provider}'` };
 }
 
+// ---------- Historique de conversation ----------
+// Les providers n'acceptent ici qu'un message user unique : la fin de la
+// conversation est formatée en bloc texte injecté devant le prompt. Le
+// contenu journalisé (gateway logs, Vectorize) reste le prompt brut.
+const HISTORY_MAX_MESSAGES = 20;
+const HISTORY_MAX_CHARS = 7000;
+
+async function conversationHistoryBlock(env, conversationId, currentMessage) {
+  if (!conversationId) return "";
+  const tail = await getConversationTail(env, conversationId, HISTORY_MAX_MESSAGES).catch(() => []);
+  if (!tail.length) return "";
+  const items = [...tail];
+  // Le message courant peut déjà être journalisé (retry) : on retire la
+  // toute dernière entrée user identique.
+  const last = items[items.length - 1];
+  if (last?.role === "user" && last.content === currentMessage) items.pop();
+  if (!items.length) return "";
+  const lines = [];
+  let budget = HISTORY_MAX_CHARS;
+  for (let i = items.length - 1; i >= 0 && budget > 0; i--) {
+    const m = items[i];
+    const label = m.role === "user" ? "Utilisateur" : m.role === "assistant" ? "Assistant" : String(m.role || "?");
+    const line = `${label} : ${String(m.content || "").slice(0, 1200)}`;
+    if (line.length > budget) break;
+    lines.unshift(line);
+    budget -= line.length;
+  }
+  if (!lines.length) return "";
+  return `=== MESSAGES PRÉCÉDENTS DE LA CONVERSATION ===\n${lines.join("\n")}\n=== FIN DE L'HISTORIQUE ===`;
+}
+
 async function runProviderPlan(env, plan, shared) {
-  const { message, maxTokens, options, runGateway, conversationId, gatewayMetadataFn, webMode = null, image = null } = shared;
+  const { message, storedMessage = message, maxTokens, options, runGateway, conversationId, gatewayMetadataFn, webMode = null, image = null } = shared;
   const accountId = env.CLOUDFLARE_ACCOUNT_ID;
   const gatewayId = options?.gatewayId || env.AI_GATEWAY_WORKSPACE;
   const aigHeaders = {};
@@ -475,7 +508,7 @@ async function runProviderPlan(env, plan, shared) {
   // Web-search mode: the instruction goes to every provider; real results are
   // fetched once (lazily) for providers without native grounding.
   const webInstruction = webMode ? `\n\n${WEB_SEARCH_MODES[webMode]}` : "";
-  const webQuery = options?.webSearchQuery || message;
+  const webQuery = options?.webSearchQuery || storedMessage;
   let webCtxPromise = null;
   const webCtxFor = (kind) => {
     if (!webMode || kind === "gemini") return Promise.resolve("");
@@ -491,7 +524,7 @@ async function runProviderPlan(env, plan, shared) {
     const webCtx = await webCtxFor(kind);
     if (webCtx) msg += `\n\n${webCtx}`;
     if (entry?.use_search) {
-      const ctxBlock = await searchContext(env, message).catch(() => "");
+      const ctxBlock = await searchContext(env, storedMessage).catch(() => "");
       if (ctxBlock) msg = `${ctxBlock}\n\n${msg}`;
       else if (entry?.block_on_error) {
         return { ok: false, error: "AI Search context required but unavailable.", provider: entry.provider };
@@ -519,19 +552,19 @@ async function runProviderPlan(env, plan, shared) {
         assistantResponse: attempt.content,
       };
       await logAssistantResponse(env, {
-        gatewayMetadataFn, conversationId, gatewayMetadata: runGateway, content: attempt.content, gatewayId,
+        gatewayMetadataFn, conversationId, gatewayMetadata: runGateway, content: attempt.content, gatewayId, userId: options?.userId,
       });
       await indexConversation(env, options, {
         conversationId,
         conversationName: result.conversationName,
-        userContent: message,
+        userContent: storedMessage,
         assistantContent: attempt.content,
         gatewayId,
       });
       return result;
     }
     errors.push(`${entry.provider}: ${attempt?.error || "failed"}`);
-    console.warn("Provider request failed");
+    logWarn("ai.provider.failed", { provider: entry.provider, error: attempt?.error || "failed" });
     if (conversationId && gatewayMetadataFn && accountId && gatewayId && env.AI_CF_API_TOKEN) {
       try { await deleteMessageLogs(env, conversationId, message, "user"); } catch { /* best-effort */ }
     }
@@ -568,12 +601,18 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
     const conversationName = options?.conversationName || null;
     const titleModel = options?.titleGenerationModel || null;
     gatewayMetadata = await gatewayMetadataFn(
-      env, conversationId, conversationName, message, "user", titleModel, new Date().toISOString()
+      env, conversationId, conversationName, message, "user", titleModel, new Date().toISOString(), null,
+      { userId: options?.userId || null }
     );
     conversationId = gatewayMetadata?.gateway?.metadata?.conversationId || conversationId;
   }
   if (gatewayMetadata?.gateway?.metadata) gatewayMetadata.gateway.metadata.model = actualModel;
   const runGateway = gatewayMetadataWithId(gatewayMetadata, options?.gatewayId);
+
+  // Historique : le modèle reçoit la fin de la conversation injectée devant
+  // le prompt ; `message` reste le contenu brut journalisé/affiché.
+  const historyBlock = await conversationHistoryBlock(env, conversationId, message).catch(() => "");
+  const modelMessage = historyBlock ? `${historyBlock}\n\n${message}` : message;
 
   // Caller-requested web-search mode (web_search): spelling | quick | deep |
   // enrich. The worker appends the mode instruction to the prompt and picks
@@ -584,7 +623,7 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
   const webInstruction = webMode ? `\n\n${WEB_SEARCH_MODES[webMode]}` : "";
   let webCtxPromise = null;
   const webMsgFor = async (kind) => {
-    let msg = `${message}${webInstruction}`;
+    let msg = `${modelMessage}${webInstruction}`;
     if (webMode && kind !== "gemini") {
       webCtxPromise = webCtxPromise || fetchWebContext(webQuery).catch(() => "");
       const ctx = await webCtxPromise;
@@ -601,7 +640,7 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
   const contextPlan = overridePlan || await loadContextPlan(env, options);
   if (contextPlan) {
     return await runProviderPlan(env, contextPlan, {
-      message, maxTokens: options.maxTokens || 512, options, runGateway,
+      message: modelMessage, storedMessage: message, maxTokens: options.maxTokens || 512, options, runGateway,
       conversationId, gatewayMetadataFn, webMode, image: inputImage,
     });
   }
@@ -629,7 +668,7 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
         }),
       });
     } else {
-      console.warn("GEMINI_API_TOKEN is not configured; skipping Gemini for this workspace request.");
+      logWarn("ai.provider.skipped", { provider: "gemini", reason: "token_missing" });
     }
     if (providerToken(env,"groq")) {
       providers.push({
@@ -639,7 +678,7 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
         }),
       });
     } else {
-      console.warn("GROQ_API_TOKEN is not configured; skipping Groq for this workspace request.");
+      logWarn("ai.provider.skipped", { provider: "groq", reason: "token_missing" });
     }
 
     if (providers.length && (!accountId || !gatewayId)) {
@@ -666,7 +705,7 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
           assistantResponse: attempt.content,
         };
         await logAssistantResponse(env, {
-          gatewayMetadataFn, conversationId, gatewayMetadata: runGateway, content: attempt.content, gatewayId,
+          gatewayMetadataFn, conversationId, gatewayMetadata: runGateway, content: attempt.content, gatewayId, userId: options?.userId,
         });
         await indexConversation(env, options, {
           conversationId,
@@ -677,16 +716,16 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
         });
         return result;
       }
-      console.warn("Provider request failed");
+      logWarn("ai.provider.failed", { provider: provider.name, error: attempt?.error || "failed" });
       if (conversationId && gatewayMetadataFn) {
         try {
           await deleteMessageLogs(env, conversationId, message, "user");
         } catch (error) {
-          console.error("Provider request failed");
+          logWarn("ai.gateway.delete_failed", { conversationId, error: errMsg(error) });
         }
       }
     }
-    console.warn("All external AI providers failed; falling back to Workers AI.");
+    logWarn("ai.providers.exhausted", { tried: providers.length, model: actualModel });
   }
   
   // Use Cloudflare Workers AI binding
@@ -698,7 +737,7 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
       if (isImageModel) {
         // Image generation format
         aiModel = env.AI.run(actualModel, {
-          prompt: message,
+          prompt: modelMessage,
         }, runGateway);
       } else if (inputImage) {
         // Vision input — route to a Workers AI vision model, not the
@@ -743,7 +782,7 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
             const base64 = btoa(binary);
             content = `data:image/png;base64,${base64}`;
           } catch (error) {
-            console.error("Error converting image to base64");
+            logError("ai.image.encode_failed", { model: actualModel, error: errMsg(error) });
             content = JSON.stringify({ error: "Failed to convert image" });
           }
         } else if (response?.image || response?.data?.[0]?.url) {
@@ -768,7 +807,7 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
       
       // Save assistant response to Gateway logs using a lightweight model call
       await logAssistantResponse(env, {
-        gatewayMetadataFn, conversationId, gatewayMetadata: runGateway, content, gatewayId: options?.gatewayId,
+        gatewayMetadataFn, conversationId, gatewayMetadata: runGateway, content, gatewayId: options?.gatewayId, userId: options?.userId,
       });
       
       // Build result object
@@ -802,7 +841,7 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
 
       return result;
     } catch (error) {
-      console.error("Cloudflare AI error");
+      logError("ai.workers_ai.failed", { model: actualModel, error: errMsg(error) });
       
       // Remove the user prompt log when the model call fails — the gateway
       // already recorded it, so delete the actual entry instead of tombstoning.
@@ -810,7 +849,7 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
         try {
           await deleteMessageLogs(env, conversationId, message, "user");
         } catch (deleteError) {
-          console.error("Failed to delete failed-message log");
+          logWarn("ai.gateway.delete_failed", { conversationId, error: errMsg(deleteError) });
         }
       }
       

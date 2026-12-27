@@ -1,4 +1,6 @@
 // Functions to fetch and parse Cloudflare Gateway AI logs
+import { deleteConversationVectorsFrom } from "./vectorize.js";
+import { logWarn, errMsg } from "../../log.js";
 
 // Deleted / censored conversation IDs historically lived in the "storage" D1
 // database, table "artificial-intelligence" (status: 'deleted' | 'censored'),
@@ -30,13 +32,13 @@ export async function getDeletedConversations(env) {
         .all();
       return (results || []).map((row) => row.conversation_id);
     } catch (error) {
-      console.error("Failed to get deleted conversations from D1");
+      logWarn("ai.gateway.tombstones_d1_failed", { error: errMsg(error) });
     }
   }
   try {
     return await kvDeletedList(env);
   } catch (error) {
-    console.error("Failed to get deleted conversations");
+    logWarn("ai.gateway.tombstones_kv_failed", { error: errMsg(error) });
     return [];
   }
 }
@@ -59,6 +61,8 @@ function logEntryId(log) {
 
 // Find gateway log ids belonging to a conversation (optionally narrowed to a
 // single role/content pair). Scans every configured gateway, all pages.
+// Each match also carries the parsed metadata (timestamp, role, content) so
+// callers can order entries and implement truncation.
 async function findConversationLogIds(env, { conversationId, role, content }: any = {}) {
   const matches = [];
   const perPage = 50;
@@ -76,7 +80,13 @@ async function findConversationLogIds(env, { conversationId, role, content }: an
         if (content != null && metadata.messageContent !== content) continue;
         const id = logEntryId(log);
         if (!id) throw new Error("history_incomplete");
-        matches.push({ gatewayId, id: String(id) });
+        matches.push({
+          gatewayId,
+          id: String(id),
+          timestamp: metadata.timestamp || log?.timestamp || log?.created_at || null,
+          role: metadata.messageRole || null,
+          content: metadata.messageContent ?? null,
+        });
       }
       if (!pageHasMore || !logs || logs.length === 0) break;
       if (page >= 500) throw new Error("history_incomplete");
@@ -380,19 +390,116 @@ export async function getConversationMessages(env, conversationId, limit = 100, 
       role: metadata.messageRole,
       model: metadata.model,
       content: metadata.messageContent,
-      timestamp: metadata.timestamp || log.created_at || log.timestamp
+      timestamp: metadata.timestamp || log.created_at || log.timestamp,
+      // true sur le tout premier message de la conversation (flag posé par
+      // getGatewayMetadata quand aucun conversationId n'est fourni).
+      isStart: metadata.conversationStart === true
     };
   }).filter(m => m !== null);
   
-  // Sort chronologically
+  // Tri chronologique puis pagination DEPUIS LA FIN : offset=0 renvoie les
+  // `limit` messages les plus récents, offset=limit les `limit` précédents,
+  // etc. `hasMore` signifie donc « il existe des messages plus anciens » —
+  // c'est ce qui pilote le bouton « Voir plus » en haut de la conversation.
   messages.sort((a, b) => {
     const timeA = new Date(a.timestamp).getTime() || 0;
     const timeB = new Date(b.timestamp).getTime() || 0;
     return timeA - timeB;
   });
-  
-  const paginatedMessages = messages.slice(offset, offset + limit);
-  const hasMoreMessages = messages.length > offset + limit;
-  
+
+  const end = Math.max(0, messages.length - offset);
+  const start = Math.max(0, end - limit);
+  const paginatedMessages = messages.slice(start, end);
+  const hasMoreMessages = start > 0;
+
   return { messages: paginatedMessages, error: null, hasMore: hasMoreMessages };
+}
+
+// Derniers messages d'une conversation, du plus ancien au plus récent.
+// Scanne les pages récentes des gateways (ordre anti-chronologique) et
+// s'arrête dès qu'assez de messages de la conversation sont collectés —
+// beaucoup moins coûteux que getConversationMessages pour l'injection
+// d'historique à chaque prompt.
+export async function getConversationTail(env, conversationId, maxMessages = 24) {
+  if (!conversationId || !gatewayIds(env).length) return [];
+  const perPage = 50;
+  const maxPages = 10;
+  const collected = [];
+  for (const gatewayId of gatewayIds(env)) {
+    for (let page = 1; page <= maxPages && collected.length < maxMessages; page++) {
+      const { logs, error, hasMore } = await fetchGatewayLogs(env, { limit: perPage, page, gatewayId });
+      if (error) break;
+      for (const log of logs || []) {
+        let metadata: any = {};
+        try {
+          const raw = log?.metadata || log?.gateway?.metadata || "{}";
+          metadata = typeof raw === "string" ? JSON.parse(raw) : (raw || {});
+        } catch { metadata = {}; }
+        if (metadata.conversationId !== conversationId) continue;
+        if (!metadata.messageRole || !metadata.messageContent) continue;
+        collected.push({
+          role: metadata.messageRole,
+          content: metadata.messageContent,
+          timestamp: metadata.timestamp || log?.timestamp || log?.created_at || null,
+        });
+      }
+      if (!hasMore || !logs || logs.length === 0) break;
+    }
+  }
+  collected.sort((a, b) => {
+    const ta = new Date(a.timestamp || 0).getTime() || 0;
+    const tb = new Date(b.timestamp || 0).getTime() || 0;
+    return ta - tb;
+  });
+  return collected.slice(-maxMessages);
+}
+
+function entryTime(entry) {
+  const t = new Date(entry?.timestamp || 0).getTime();
+  return Number.isFinite(t) ? t : 0;
+}
+
+// Tronque une conversation à partir d'un message : supprime ce message et
+// tout ce qui suit (prompts + réponses) des logs gateway, puis des vecteurs
+// Vectorize à partir du même instant. Utilisé par l'édition d'un prompt et
+// l'arrêt d'une réponse en cours.
+//   - { role, content } : cible la DERNIÈRE entrée correspondant (repli :
+//     { timestamp } si aucune ne matche)
+// Retourne { deletedLogs, deletedVectors, cutoff } ou { error }.
+export async function truncateConversation(env, conversationId, { role = null, content = null, timestamp = null }: any = {}) {
+  if (!conversationId) return { error: "invalid_conversation_id" };
+  const entries = await findConversationLogIds(env, { conversationId });
+  if (!entries.length) return { deletedLogs: 0, deletedVectors: 0 };
+
+  let cutoff = null;
+  if (role && content != null) {
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i];
+      if (e.role === role && e.content === content && entryTime(e) > 0) { cutoff = entryTime(e); break; }
+    }
+  }
+  if (cutoff == null && timestamp) {
+    const t = new Date(timestamp).getTime();
+    if (Number.isFinite(t)) cutoff = t;
+  }
+  if (cutoff == null) return { error: "message_not_found" };
+
+  const doomed = entries.filter((e) => entryTime(e) >= cutoff);
+  const byGateway = new Map();
+  for (const { gatewayId, id } of doomed) {
+    if (!byGateway.has(gatewayId)) byGateway.set(gatewayId, []);
+    byGateway.get(gatewayId).push(id);
+  }
+  let deletedLogs = 0;
+  for (const [gatewayId, ids] of byGateway) {
+    deletedLogs += await deleteLogsById(env, gatewayId, ids);
+  }
+
+  let deletedVectors = 0;
+  try {
+    const res = await deleteConversationVectorsFrom(env, conversationId, new Date(cutoff).toISOString());
+    deletedVectors = res?.deleted || 0;
+  } catch { /* best-effort — les vecteurs orphelins ne cassent rien */ }
+
+  return { deletedLogs, deletedVectors, cutoff: new Date(cutoff).toISOString() };
 }

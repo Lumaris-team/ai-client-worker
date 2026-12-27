@@ -4,7 +4,7 @@ import { reasonning } from "./reasonning.js";
 import { search_web } from "./search_web.js";
 import { notes_remarks } from "./notes_remarks.js";
 import { fetchCloudflareLimits } from "./limits.js";
-import { getConversations, getConversationMessages, deleteConversationLogs } from "./gateway_logs.js";
+import { getConversations, getConversationMessages, deleteConversationLogs, truncateConversation } from "./gateway_logs.js";
 import { deleteConversationVectors } from "./vectorize.js";
 import { chatCatalog, splitChatId } from "./models.js";
 import { modelQuota } from "./quotas.js";
@@ -72,6 +72,7 @@ export async function AIfunction(env, subpath, method, headers, body, request, c
       conversationId,
       conversationName,
       titleGenerationModel,
+      userId: body?.userId || null,
       options: {
         ctx, gatewayId: env.AI_GATEWAY_CHAT || env.GATEWAY_ID || env.AI_GATEWAY_WORKSPACE,
         ...(choice ? {plan:{providers:[{...choice,halt_on_error:true}]},maxTokens:4096} : {}),
@@ -114,6 +115,23 @@ export async function AIfunction(env, subpath, method, headers, body, request, c
       hasMore,
       error
     };
+  }
+
+  if (parts[0] === "conversations" && parts[1] && parts[2] === "truncate" && method === "POST") {
+    // Édition d'un prompt / arrêt d'une réponse : supprime le message ciblé
+    // et tout ce qui suit dans les logs gateway + l'index Vectorize.
+    const conversationId = parts[1];
+    try {
+      const result = await truncateConversation(env, conversationId, {
+        role: typeof body?.role === "string" ? body.role : null,
+        content: typeof body?.content === "string" ? body.content : null,
+        timestamp: typeof body?.timestamp === "string" ? body.timestamp : null,
+      });
+      if (result?.error) return { success: false, error: result.error };
+      return { success: true, ...result };
+    } catch {
+      return { success: false, error: "truncation_unconfirmed" };
+    }
   }
 
   if (parts[0] === "conversations" && parts[1] && method === "DELETE") {
