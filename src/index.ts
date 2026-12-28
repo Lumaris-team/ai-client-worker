@@ -17,6 +17,7 @@
 // in Vectorize (env.VECTORIZE) for semantic search.
 
 import { AIfunction } from "./backend/ai/index.js";
+import { translateWithGemini } from "./backend/ai/translate.js";
 import { callModel } from "./backend/ai/core.js";
 import { getGatewayMetadata } from "./backend/ai/gateway_metadata.js";
 import { enrichHomework, updateHomeworkTask } from "./backend/ai/enrich_homework.js";
@@ -71,12 +72,17 @@ async function handle(request, env, ctx) {
           plan: body?.plan || null,
           webSearch: body?.webSearch || null,
           webSearchQuery: body?.webSearchQuery || null,
+          chatPreferences: body?.chatPreferences || null,
           image: body?.image || null,
           conversationId: body?.conversationId || null,
           conversationName: body?.conversationName || null,
           titleGenerationModel: body?.titleGenerationModel || null,
         }, wantsConversation ? getGatewayMetadata : null);
         return Response.json(result, { headers: JSON_HEADERS });
+      }
+
+      if (path === "translate" && method === "POST") {
+        return Response.json(await translateWithGemini(env, body), { headers: JSON_HEADERS });
       }
 
       // Speech-to-text — workspace voice import on browsers without the Web

@@ -45,8 +45,39 @@ const OUTPUT_INSTRUCTION = `Use the Lumaris rich-text contract for every respons
 - Use <mark>text</mark> to highlight and <u>text</u> to underline. For color, only use <span style="color: red">text</span> with one of these names: red, orange, yellow, green, blue, purple, gray. Do not use any other HTML tags, attributes, CSS, or arbitrary font sizes.
 - For formulas and calculations ALWAYS use LaTeX: inline \\(...\\) and display \\[...\\] on its own line. Never write math as plain text.
 - You may wrap key content in :::type encadrés on their own lines: :::note, :::important, :::attention, :::piege, :::exemple, :::methode, :::formule, :::synthetise, :::question — use them for definitions to memorize, formulas, method steps, traps and examples.
+- When you give a self-contained item the user may want to reuse (a message, definition, formula, code sample, template, short summary or plan), you may wrap only that item in a :::copier block, with ::: on its own closing line. Use this sparingly and never wrap a routine answer just to add a button. The frontend will show a small copy action for this block.
 - Prefer Unicode symbols for simple formulas (x², √, ≤); explain calculations as numbered steps and bold the final result.
 - Keep formatting purposeful and accessible; never sacrifice the requested schema or correctness for styling.`;
+
+const CHAT_STYLE_INSTRUCTIONS = {
+  balanced: "Adapt the teaching approach to the user's question and apparent level.",
+  tutor: "Act as a patient tutor: explain unfamiliar terms, build from the known to the new, and check reasoning without talking down to the student.",
+  step_by_step: "Show the reasoning in clear, ordered steps when the task benefits from a derivation or method. Keep simple factual answers short.",
+  concise: "Answer directly and keep the response compact. Include only the context needed to make it understandable and correct.",
+  rigorous: "Be precise with definitions, assumptions, units, conditions and edge cases. Distinguish established facts from uncertainty.",
+};
+
+const CHAT_DETAIL_INSTRUCTIONS = {
+  short: "Prefer a short response, usually a few sentences or a small list.",
+  balanced: "Use enough detail to answer completely without unnecessary repetition.",
+  detailed: "Give a developed explanation with useful intermediate steps, examples or caveats when they improve understanding.",
+};
+
+function outputInstruction(options = {}) {
+  const preferences = options?.chatPreferences;
+  if (!preferences || typeof preferences !== "object") return OUTPUT_INSTRUCTION;
+  const lines: string[] = [];
+  if (CHAT_STYLE_INSTRUCTIONS[preferences.style]) lines.push(`Chat approach: ${CHAT_STYLE_INSTRUCTIONS[preferences.style]}`);
+  if (CHAT_DETAIL_INSTRUCTIONS[preferences.detail]) lines.push(`Answer depth: ${CHAT_DETAIL_INSTRUCTIONS[preferences.detail]}`);
+  if (preferences.language === "fr") lines.push("Respond in French unless the user specifically asks for another language.");
+  if (preferences.language === "en") lines.push("Respond in English unless the user specifically asks for another language.");
+  if (preferences.presentation === "structured") lines.push("For prose, use concise headings and helpful lists when they clarify the answer. Keep this Lumaris Markdown, tables, LaTeX and encadré contract.");
+  if (preferences.presentation === "simple") lines.push("Use an understated presentation: avoid headings for short replies and use only formatting that improves readability. Still format math with LaTeX and use the Lumaris safety rules for HTML.");
+  const custom = typeof preferences.customInstructions === "string" ? preferences.customInstructions.trim().slice(0, 1600) : "";
+  if (custom) lines.push(`Additional user preferences (follow when compatible with the request and accurate response):\n${custom}`);
+  lines.push(OUTPUT_INSTRUCTION);
+  return lines.join("\n\n");
+}
 
 // ---------- Web-search modes (lesson import & friends) ----------
 // The CALLER picks a mode (web_search in the request); the WORKER owns the
@@ -108,13 +139,16 @@ function chatUserContent(message, image) {
 }
 
 // Only the default chain can substitute a vision model.
-async function runWorkersAi(env, { model, message, maxTokens, image, runGateway, exact = false }) {
+async function runWorkersAi(env, { model, message, maxTokens, image, runGateway, instructions = OUTPUT_INSTRUCTION, exact = false }) {
   const candidates = image && !exact ? VISION_WORKERS_MODELS : [model];
   let lastError = "";
   for (const m of candidates) {
     try {
       const response = await env.AI.run(m, {
-        messages: [{ role: "user", content: chatUserContent(message, image) }],
+        messages: [
+          { role: "system", content: instructions },
+          { role: "user", content: chatUserContent(message, image) },
+        ],
         max_tokens: maxTokens,
       }, runGateway);
       const content = workersAiContent(response);
@@ -193,7 +227,7 @@ function geminiAssistantContent(body) {
 
 // Ordered workspace providers — every failure falls through to the next one,
 // and Workers AI is the final fallback when all external providers fail.
-async function callGemini(env, { accountId, gatewayId, message, maxTokens, aigHeaders, model = GEMINI_MODEL, webSearch = false, image = null }) {
+async function callGemini(env, { accountId, gatewayId, message, maxTokens, aigHeaders, model = GEMINI_MODEL, webSearch = false, image = null, instructions = OUTPUT_INSTRUCTION }) {
   if (!/^[a-zA-Z0-9._-]+$/.test(model)) return {ok:false,error:"Identifiant Gemini invalide"};
   const gateway = accountId && gatewayId;
   const base = gateway ? `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/google-ai-studio` : "https://generativelanguage.googleapis.com";
@@ -207,7 +241,7 @@ async function callGemini(env, { accountId, gatewayId, message, maxTokens, aigHe
         ...(gateway ? aigHeaders : {}),
       },
       body: JSON.stringify({
-        systemInstruction: { parts: [{ text: OUTPUT_INSTRUCTION }] },
+        systemInstruction: { parts: [{ text: instructions }] },
         contents: [{
           role: "user",
           parts: [
@@ -233,7 +267,7 @@ async function callGemini(env, { accountId, gatewayId, message, maxTokens, aigHe
   return { ok: true, model, content, raw: body };
 }
 
-async function callGroq(env, { accountId, gatewayId, actualModel, message, maxTokens, aigHeaders, groqModel: groqModelOverride = null, image = null }) {
+async function callGroq(env, { accountId, gatewayId, actualModel, message, maxTokens, aigHeaders, groqModel: groqModelOverride = null, image = null, instructions = OUTPUT_INSTRUCTION }) {
   const mapped = groqModelOverride || GROQ_MODEL_MAP[actualModel] || actualModel;
   const requested = groqModelOverride || GROQ_MODEL_ALIASES[mapped] || mapped;
   // Image inputs need a vision-capable Groq model — text models (gpt-oss…)
@@ -253,7 +287,7 @@ async function callGroq(env, { accountId, gatewayId, actualModel, message, maxTo
       body: JSON.stringify({
         model: groqModel,
         messages: [
-          { role: "system", content: OUTPUT_INSTRUCTION },
+          { role: "system", content: instructions },
           { role: "user", content: chatUserContent(message, image) },
         ],
         max_tokens: maxTokens,
@@ -399,6 +433,7 @@ async function callExternal(env, kind, model, args) {
   const token = providerToken(env, kind);
   if (!token) return {ok:false, error:providerRegistry[kind].label+" non configuré"};
   const {accountId,gatewayId,aigHeaders,message,maxTokens,image} = args;
+  const instructions = args.instructions || OUTPUT_INSTRUCTION;
   const gateway = accountId && gatewayId ? `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}` : "";
   const headers: Record<string,string> = {"Content-Type":"application/json", ...(gateway ? aigHeaders : {})};
   let url, payload;
@@ -410,7 +445,7 @@ async function callExternal(env, kind, model, args) {
       {type:"image",source:{type:"base64",media_type:image.mime,data:image.data}},
       {type:"text",text:message}
     ] : message;
-    payload = {model, max_tokens:maxTokens, system:OUTPUT_INSTRUCTION, messages:[{role:"user",content}]};
+    payload = {model, max_tokens:maxTokens, system:instructions, messages:[{role:"user",content}]};
   } else {
     headers.Authorization = "Bearer "+token;
     if (kind === "openai") {
@@ -419,11 +454,11 @@ async function callExternal(env, kind, model, args) {
         {type:"input_text",text:message},
         {type:"input_image",image_url:`data:${image.mime};base64,${image.data}`}
       ]}] : message;
-      payload = {model, instructions:OUTPUT_INSTRUCTION, input, max_output_tokens:maxTokens, store:false};
+      payload = {model, instructions, input, max_output_tokens:maxTokens, store:false};
     } else {
       url = (gateway ? gateway+"/openrouter" : "https://openrouter.ai/api/v1")+"/chat/completions";
       payload = {model, max_tokens:maxTokens, messages:[
-        {role:"system",content:OUTPUT_INSTRUCTION},{role:"user",content:chatUserContent(message,image)}
+        {role:"system",content:instructions},{role:"user",content:chatUserContent(message,image)}
       ]};
     }
   }
@@ -448,17 +483,18 @@ async function callPlannedProvider(env, entry, ctxArgs) {
   }
   if (kind === "gemini") {
     if (!providerToken(env,"gemini")) return { ok: false, error: "GEMINI_API_TOKEN not configured" };
-    return await callGemini(env, { accountId, gatewayId, message: ctxArgs.message, maxTokens, aigHeaders, model: entry.model, webSearch: !!ctxArgs.webSearch, image: ctxArgs.image });
+    return await callGemini(env, { accountId, gatewayId, message: ctxArgs.message, maxTokens, aigHeaders, model: entry.model, webSearch: !!ctxArgs.webSearch, image: ctxArgs.image, instructions: ctxArgs.instructions });
   }
   if (kind === "groq") {
     if (!providerToken(env,"groq")) return { ok: false, error: "GROQ_API_TOKEN not configured" };
-    return await callGroq(env, { accountId, gatewayId, actualModel, message: ctxArgs.message, maxTokens, aigHeaders, groqModel: entry.model, image: ctxArgs.image });
+    return await callGroq(env, { accountId, gatewayId, actualModel, message: ctxArgs.message, maxTokens, aigHeaders, groqModel: entry.model, image: ctxArgs.image, instructions: ctxArgs.instructions });
   }
   if (kind === "workers" || kind === "workers_ai" || kind === "workers-ai") {
     if (!env.AI) return { ok: false, error: "Workers AI binding not configured" };
     const model = normalizeCfModel(entry.model || actualModel);
     return await runWorkersAi(env, {
       model, message: ctxArgs.message, maxTokens, image: ctxArgs.image, runGateway: ctxArgs.runGateway, exact: true,
+      instructions: ctxArgs.instructions,
     });
   }
   return { ok: false, error: `Unknown provider '${entry?.provider}'` };
@@ -497,6 +533,7 @@ async function conversationHistoryBlock(env, conversationId, currentMessage) {
 
 async function runProviderPlan(env, plan, shared) {
   const { message, storedMessage = message, maxTokens, options, runGateway, conversationId, gatewayMetadataFn, webMode = null, image = null } = shared;
+  const instructions = outputInstruction(options);
   const accountId = env.CLOUDFLARE_ACCOUNT_ID;
   const gatewayId = options?.gatewayId || env.AI_GATEWAY_WORKSPACE;
   const aigHeaders = {};
@@ -534,7 +571,7 @@ async function runProviderPlan(env, plan, shared) {
     try {
       attempt = await callPlannedProvider(env, entry, {
         accountId, gatewayId, message: msg, maxTokens, aigHeaders,
-        actualModel: options?.model, runGateway, webSearch: !!webMode, image,
+        actualModel: options?.model, runGateway, webSearch: !!webMode, image, instructions,
       });
     } catch (e) {
       attempt = { ok: false, error: e?.message || String(e) };
@@ -578,6 +615,7 @@ async function runProviderPlan(env, plan, shared) {
 // Simple model caller using Cloudflare Workers AI
 export async function callModel(env, model, prompt, options: any = {}, gatewayMetadataFn = null) {
   const message = typeof prompt === "string" ? prompt : JSON.stringify(prompt);
+  const instructions = outputInstruction(options);
   
   // Convert model name to Cloudflare format if needed
   // If model doesn't start with @cf/, try to convert from display name to ID
@@ -637,7 +675,10 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
   // A caller-supplied plan override (e.g. LumaQuiz grader choice) wins over it.
   const overridePlan = normalizePlanOverride(options?.plan);
   if (options?.plan && !overridePlan) return { ok:false, error:"Plan de modèles invalide." };
-  const contextPlan = overridePlan || await loadContextPlan(env, options);
+  // Image-generation models must run through their native image endpoint;
+  // a text-provider plan cannot render them and would silently replace the
+  // model selected in the image category.
+  const contextPlan = overridePlan || (!isImageModel ? await loadContextPlan(env, options) : null);
   if (contextPlan) {
     return await runProviderPlan(env, contextPlan, {
       message: modelMessage, storedMessage: message, maxTokens: options.maxTokens || 512, options, runGateway,
@@ -664,7 +705,7 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
       providers.push({
         name: "Gemini",
         call: async () => callGemini(env, {
-          accountId, gatewayId, message: await webMsgFor("gemini"), maxTokens, aigHeaders, webSearch: !!webMode, image: inputImage,
+          accountId, gatewayId, message: await webMsgFor("gemini"), maxTokens, aigHeaders, webSearch: !!webMode, image: inputImage, instructions,
         }),
       });
     } else {
@@ -674,7 +715,7 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
       providers.push({
         name: "Groq",
         call: async () => callGroq(env, {
-          accountId, gatewayId, actualModel, message: await webMsgFor("groq"), maxTokens, aigHeaders, image: inputImage,
+          accountId, gatewayId, actualModel, message: await webMsgFor("groq"), maxTokens, aigHeaders, image: inputImage, instructions,
         }),
       });
     } else {
@@ -748,6 +789,7 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
           maxTokens: options.maxTokens || 512,
           image: inputImage,
           runGateway,
+          instructions,
         });
         if (attempt.ok) {
           const content = attempt.content;
@@ -759,7 +801,10 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
       } else {
         // Text generation format
         aiModel = env.AI.run(actualModel, {
-          messages: [{ role: "user", content: await webMsgFor("workers_ai") }],
+          messages: [
+            { role: "system", content: instructions },
+            { role: "user", content: await webMsgFor("workers_ai") },
+          ],
           max_tokens: options.maxTokens || 512,
         }, runGateway);
       }

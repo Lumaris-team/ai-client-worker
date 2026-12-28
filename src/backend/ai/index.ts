@@ -25,6 +25,26 @@ const CATEGORY_ALIASES = {
   "pictures": "pictures",
 };
 
+const CHAT_PREFERENCE_OPTIONS = {
+  style: ["balanced", "tutor", "step_by_step", "concise", "rigorous"],
+  detail: ["balanced", "short", "detailed"],
+  language: ["auto", "fr", "en"],
+  presentation: ["structured", "simple"],
+};
+
+function normalizeChatPreferences(value) {
+  const raw = value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  const defaults = { style: "balanced", detail: "balanced", language: "auto", presentation: "structured" };
+  const result = {};
+  for (const [key, choices] of Object.entries(CHAT_PREFERENCE_OPTIONS)) {
+    result[key] = choices.includes(raw[key]) ? raw[key] : defaults[key];
+  }
+  result.customInstructions = typeof raw.customInstructions === "string"
+    ? raw.customInstructions.trim().slice(0, 1600)
+    : "";
+  return result;
+}
+
 export async function AIfunction(env, subpath, method, headers, body, request, ctx = null) {
   // Remove query parameters from subpath for routing
   const pathOnly = subpath?.split("?")[0] || "";
@@ -49,7 +69,14 @@ export async function AIfunction(env, subpath, method, headers, body, request, c
     const prompt = body?.prompt || "";
     const conversationId = body?.conversationId || null;
     const conversationName = body?.conversationName || null;
+    // Map frontend category names to backend category names
+    const mappedCategory = CATEGORY_ALIASES[category] || category;
     const choice = splitChatId(model);
+    const selectedPlan = choice
+      ? { providers: [{ ...choice, halt_on_error: true }] }
+      : mappedCategory !== "pictures" && model.startsWith("@cf/")
+        ? { providers: [{ provider: "workers", model, halt_on_error: true }] }
+        : null;
     const titleGenerationModel = !choice && typeof body.titleGenerationModel === "string" &&
       body.titleGenerationModel.startsWith("@cf/") ? body.titleGenerationModel : null;
     
@@ -57,13 +84,11 @@ export async function AIfunction(env, subpath, method, headers, body, request, c
     if (titleGenerationModel) {
     }
     
-    // Map frontend category names to backend category names
-    const mappedCategory = CATEGORY_ALIASES[category] || category;
     const fn = Object.hasOwn(CATEGORIES, mappedCategory) ? CATEGORIES[mappedCategory] : null;
     if (!fn) return { error: "unknown category" };
     
     
-    if (choice && (choice.model.length > 200 || mappedCategory === "pictures")) return {error:"Modèle incompatible."};
+    if (model.length > 220 || (choice && (choice.model.length > 200 || mappedCategory === "pictures"))) return {error:"Modèle incompatible."};
     // Call category function — ctx flows through options for Vectorize waitUntil
     const resp = await fn(env, model, {
       prompt,
@@ -75,7 +100,9 @@ export async function AIfunction(env, subpath, method, headers, body, request, c
       userId: body?.userId || null,
       options: {
         ctx, gatewayId: env.AI_GATEWAY_CHAT || env.GATEWAY_ID || env.AI_GATEWAY_WORKSPACE,
-        ...(choice ? {plan:{providers:[{...choice,halt_on_error:true}]},maxTokens:4096} : {}),
+        maxTokens: choice ? 4096 : 2048,
+        chatPreferences: normalizeChatPreferences(body?.preferences),
+        ...(selectedPlan ? { plan: selectedPlan } : {}),
         ...(mappedCategory === "search_web" ? {webSearch:"quick"} : {})
       }
     });
