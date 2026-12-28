@@ -43,10 +43,12 @@ const OUTPUT_INSTRUCTION = `Use the Lumaris rich-text contract for every respons
 - For human-readable prose, use standard Markdown: # headings for visual hierarchy and size, **bold**, *italic*, ordered/unordered lists, and fenced code blocks.
 - Use pipe tables (| col | col | with a |---|---| separator) for comparisons and data — never fake tables with spaces.
 - Use <mark>text</mark> to highlight and <u>text</u> to underline. For color, only use <span style="color: red">text</span> with one of these names: red, orange, yellow, green, blue, purple, gray. Do not use any other HTML tags, attributes, CSS, or arbitrary font sizes.
-- For formulas and calculations ALWAYS use LaTeX: inline \\(...\\) and display \\[...\\] on its own line. Never write math as plain text.
+- For every mathematical expression, formula, calculation and equation ALWAYS use inline \\(...\\) or display \\[...\\] delimiters. Put display math on its own lines, match every delimiter, and never leave raw or half-open math markers. In strict JSON, escape backslashes so the JSON remains valid.
+- Use standard KaTeX-compatible LaTeX and grouped scripts: x_{n+1}, a^{n+1}, \\frac{a}{b}, \\sqrt{x}. Use \\mathbb{N}, \\mathbb{Z}, \\mathbb{D}, \\mathbb{Q}, \\mathbb{R}, \\mathbb{C} for number sets and \\in, \\notin, \\subseteq, \\cup, \\cap, \\forall, \\exists where needed.
+- For functions and analysis, use commands such as \\sin, \\cos, \\ln, \\lim_{x\\to a}, f'(x), \\frac{\\mathrm{d}f}{\\mathrm{d}x}, and \\int_a^b f(x)\\,\\mathrm{d}x. Put units in \\mathrm{...}, words inside math in \\text{...}, and French decimal commas as 3{,}14. State domains and hypotheses precisely; preserve the source meaning and do not invent missing steps.
 - You may wrap key content in :::type encadrés on their own lines: :::note, :::important, :::attention, :::piege, :::exemple, :::methode, :::formule, :::synthetise, :::question — use them for definitions to memorize, formulas, method steps, traps and examples.
 - When you give a self-contained item the user may want to reuse (a message, definition, formula, code sample, template, short summary or plan), you may wrap only that item in a :::copier block, with ::: on its own closing line. Use this sparingly and never wrap a routine answer just to add a button. The frontend will show a small copy action for this block.
-- Prefer Unicode symbols for simple formulas (x², √, ≤); explain calculations as numbered steps and bold the final result.
+- Explain calculations as numbered steps and state the final result with its domain and conditions.
 - Keep formatting purposeful and accessible; never sacrifice the requested schema or correctness for styling.`;
 
 const CHAT_STYLE_INSTRUCTIONS = {
