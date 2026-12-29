@@ -107,12 +107,26 @@ async function fetchTodayUsage(env) {
 // Gateway usage is measured in tokens. It does not disclose a cross-provider cap.
 export async function fetchCloudflareLimits(env) {
   const usage = await fetchTodayUsage(env);
+  const directUsage = await todayDirectProviderUsage(env);
+  const providerCounts: Record<string, number> = Object.fromEntries(
+    Object.entries(usage?.providers || {}).map(([provider, value]: any) => [provider, Number(value?.used) || 0])
+  );
+  for (const item of directUsage) providerCounts[item.provider] = (providerCounts[item.provider] || 0) + item.totalTokens;
+  const total = (Number(usage?.total) || 0) + directUsage.reduce((sum, item) => sum + item.totalTokens, 0);
+  const totalWithDirect = total || (usage ? 0 : null);
+  const models = [...(usage?.models || []).map((item) => ({ ...item,
+    percentage: total ? Math.round((Number(item.consumption) || 0) / total * 100) : 0,
+  })), ...directUsage.map((item) => ({
+    id: `${item.provider} · ${item.model}`, name: `${item.provider} · ${item.model}`,
+    brand: item.provider, consumption: item.totalTokens,
+    percentage: total ? Math.round((item.totalTokens / total) * 100) : 0,
+  }))];
   return {
-    daily:{used:usage?.total ?? null, unit:"tokens", resetsAt:usage?.resetsAt},
-    providers:usage?.providers ?? {},
-    models:usage?.models ?? [],
+    daily:{used:totalWithDirect, unit:"tokens", resetsAt:usage?.resetsAt || new Date(Date.UTC(new Date().getUTCFullYear(),new Date().getUTCMonth(),new Date().getUTCDate()+1)).toISOString()},
+    providers:Object.fromEntries(Object.entries(providerCounts).map(([provider,used])=>[provider,{used,unit:"tokens"}])),
+    models,
     providerConfiguration: await listProviderUsage(env),
-    directUsage: await todayDirectProviderUsage(env),
+    directUsage,
   };
 }
 

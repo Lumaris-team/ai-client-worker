@@ -48,6 +48,8 @@ test('live catalogs paginate, filter non-chat entries and keep native IDs distin
           {id:'org/audio',architecture:{output_modalities:['audio']}}]});
       case 'generativelanguage.googleapis.com':
         return json({models:[{name:'models/gem-demo',supportedGenerationMethods:['generateContent'],inputTokenLimit:100,outputTokenLimit:14}]});
+      case 'ai.hackclub.com':
+        return json({data:[]});
       default: throw new Error('Unexpected request');
     }
   });

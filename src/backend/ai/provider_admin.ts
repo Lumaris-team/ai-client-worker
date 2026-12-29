@@ -17,7 +17,7 @@ function safeProvider(provider: any, hasToken: boolean) {
   };
 }
 
-async function reviewerCall(env: any, reviewer: any, prompt: string, search = false) {
+async function reviewerCall(env: any, reviewer: any, prompt: string, search = false, searchQuery = "") {
   const provider = String(reviewer?.provider || "").toLowerCase();
   const model = String(reviewer?.model || "").trim();
   if (!provider || !model || model.length > 200) throw new Error("Choisissez un modèle IA déjà disponible pour l’assistance.");
@@ -26,6 +26,7 @@ async function reviewerCall(env: any, reviewer: any, prompt: string, search = fa
     gatewayId: env.AI_GATEWAY_WORKSPACE || env.AI_GATEWAY_CHAT || env.GATEWAY_ID,
     plan: { providers: [{ provider, model, enabled: true, halt_on_error: true, use_search: search }] },
     webSearch: search ? "quick" : null,
+    webSearchQuery: searchQuery || prompt.slice(0, 300),
   });
   if (!result?.ok) throw new Error(String(result?.error || "Le modèle choisi n’a pas répondu.").slice(0, 300));
   return String(result.response || result.assistantResponse || "").slice(0, 10000);
@@ -58,7 +59,9 @@ async function assist(env: any, body: any) {
     "Configuration actuelle (sans secret):", JSON.stringify(config),
     issue ? "Résultat/erreur du test (sans secret):\n" + issue : "",
   ].filter(Boolean).join("\n\n");
-  const raw = await reviewerCall(env, body?.reviewer, prompt, mode === "complete" || body?.search === true);
+  const search = mode === "complete" || body?.search === true;
+  const searchQuery = `${config.name || "AI provider"} official API documentation model list endpoint quota ${config.provider_url}`.slice(0, 280);
+  const raw = await reviewerCall(env, body?.reviewer, prompt, search, searchQuery);
   const suggested = parseAssistantJSON(raw);
   const merged = { ...config, ...suggested };
   for (const key of ["provider_url", "models_url", "quota_url"]) if (merged[key]) merged[key] = validateProviderURL(merged[key], key !== "provider_url");
@@ -88,7 +91,7 @@ async function testDraft(env: any, body: any, existing: any = null) {
   if (existing?.cloudflare_managed) throw new Error("Les paramètres de cet endpoint sont gérés par Cloudflare.");
   let token = String(body?.token || "").trim();
   if (!token && existing) token = await getProviderToken(env, id);
-  if (!token && JSON.stringify(provider.request_format.headers || {}).includes("{{token}}")) {
+  if (!token && !provider.public_models && JSON.stringify(provider.request_format.headers || {}).includes("{{token}}")) {
     throw new Error("La clé API est requise pour tester ce fournisseur.");
   }
   const models = await discover(env, provider, token);
@@ -99,9 +102,14 @@ async function testDraft(env: any, body: any, existing: any = null) {
   return { provider, token, models, model: selected.id, test: result };
 }
 
-async function maybeRepair(env: any, body: any, diagnostic: string) {
+async function maybeRepair(env: any, body: any, diagnostic: string, providerId = "") {
   if (!body?.reviewer?.provider || !body?.reviewer?.model) return null;
-  try { return await assist(env, { ...body, mode: "repair", diagnostic }); }
+  try {
+    let safeDiagnostic = String(diagnostic || "").slice(0, 1600);
+    const token = String(body?.token || (providerId || body?.providerId ? await getProviderToken(env, String(providerId || body.providerId)) : ""));
+    if (token) safeDiagnostic = safeDiagnostic.replaceAll(token, "[clé masquée]");
+    return await assist(env, { ...body, mode: "repair", search: true, diagnostic: safeDiagnostic });
+  }
   catch (error) { return { error: safeError(error) }; }
 }
 
@@ -111,7 +119,7 @@ export async function AIProviderAdmin(env: any, subpath: string, method: string,
   let id = parts[1] || "";
   try {
     if (action === "list" && method === "GET") {
-      const providers = await listAIProviders(env);
+      const providers = await listAIProviders(env, true);
       return { providers: await Promise.all(providers.map(async (provider) => safeProvider(provider, await providerHasToken(env, provider.provider_id)))) };
     }
     if (action === "assist" && method === "POST") return { ...(await assist(env, body)) };
@@ -127,12 +135,12 @@ export async function AIProviderAdmin(env: any, subpath: string, method: string,
         if (!checked.test.ok) {
           const diagnostic = `${checked.test.error}\nRéponse: ${checked.test.response}`;
           return { ok: false, error: checked.test.error, response: checked.test.response, models: checked.models, model: checked.model,
-            repair: await maybeRepair(env, body, diagnostic) };
+            repair: await maybeRepair(env, body, diagnostic, id) };
         }
         return { ok: true, models: checked.models, model: checked.model, response: "ok" };
       } catch (error) {
         const diagnostic = safeError(error);
-        return { ok: false, error: diagnostic, models: [], repair: await maybeRepair(env, body, diagnostic) };
+        return { ok: false, error: diagnostic, models: [], repair: await maybeRepair(env, body, diagnostic, id) };
       }
     }
 
@@ -148,9 +156,18 @@ export async function AIProviderAdmin(env: any, subpath: string, method: string,
         body = { ...body, providerId: candidate };
         id = candidate;
       }
+      if (body?.draft?.enabled === false) {
+        const provider = normalizeCustomProvider(body.draft, id);
+        provider.enabled = false;
+        provider.is_builtin = !!existing?.is_builtin;
+        provider.models = existing?.models || [];
+        await persistProvider(env, provider, existing?.default_parameters || undefined);
+        if (String(body?.token || "").trim()) await saveProviderToken(env, id, String(body.token).trim());
+        return { ok: true, active: false, provider: safeProvider(provider, await providerHasToken(env, id)) };
+      }
       const checked = await testDraft(env, body, existing);
-      if (!checked.test.ok) return { error: checked.test.error, response: checked.test.response, repair: await maybeRepair(env, body, `${checked.test.error}\n${checked.test.response}`) };
-      checked.provider.enabled = true;
+      if (!checked.test.ok) return { error: checked.test.error, response: checked.test.response, repair: await maybeRepair(env, body, `${checked.test.error}\n${checked.test.response}`, id) };
+      checked.provider.enabled = body?.draft?.enabled !== false;
       checked.provider.models = checked.models;
       checked.provider.is_builtin = !!existing?.is_builtin;
       checked.provider.cloudflare_managed = false;

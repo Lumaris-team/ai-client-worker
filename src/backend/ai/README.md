@@ -239,11 +239,17 @@ export async function notes_remarks(env, model, params)
 - `getGatewayMetadata(env)`: Retrieve gateway configuration and metadata
 - Metadata caching and management
 
-### Workspace model provider
+### Provider registry and model priorities
 
-Workspace `/run` requests try external providers through the `lumaris-workspace` AI Gateway in order — **Gemini 3.1 Flash-Lite (`gemini-3.1-flash-lite`, Google AI Studio route), then Groq** — and fall back to Workers AI when every configured provider fails. ANY provider error (HTTP error, empty response, network failure, blocked prompt) moves to the next provider; there is no error that aborts the chain early. A provider is only attempted when its token secret is configured. Image-generation requests continue to use Workers AI, and conversation logging and Vectorize indexing remain enabled.
+API providers are stored in the account's `settings` D1 `ai_providers` table. Each row describes the provider, model-list endpoint, quota endpoint, transport/request template, capabilities, gateway route and a JSON snapshot of reset defaults. Model catalog responses are cached in `models_json`. Workers AI stays a Cloudflare binding and is exposed as a synthetic provider; it does not need an API provider row.
 
-Set the secrets from the `ai-client-worker` directory with `npx wrangler secret put GEMINI_API_TOKEN`, `npx wrangler secret put GROQ_API_TOKEN` and `npx wrangler secret put AI_GATEWAY_AUTH_TOKEN`. `GEMINI_API_TOKEN` is the Google AI Studio key (sent as `x-goog-api-key`); `GROQ_API_TOKEN` is the Groq provider key; `AI_GATEWAY_AUTH_TOKEN` is created in AI Gateway Settings with the `Run` permission and is sent as `cf-aig-authorization` for authenticated gateways. Do not add any value to `wrangler.jsonc`; the account updater preserves already-deployed secret bindings when placeholders are empty. If neither provider secret is configured, workspace generation uses Workers AI and logs a warning.
+The provider editor is served through the authenticated `main-client-worker` settings route and proxied to this worker. Custom credentials are encrypted with AES-GCM in `ai_provider_secrets`; `AI_PROVIDER_ENCRYPTION_KEY` is a per-account secret binding provisioned by `update-client-account`. Never put the encryption key or provider keys in `wrangler.jsonc`. The settings UI never receives an existing key. Deleting the provider also deletes its encrypted key.
+
+Custom providers remain disabled until model discovery succeeds and a test request returns exactly `ok` for `Say exactly "ok"`. If discovery or the test fails, the UI can ask a selected working model to research/correct the format. That model receives the configuration and sanitized diagnostic without the provider key. Requests and model catalogs use the D1 request metadata; built-in Cloudflare AI Gateway routes remain locked and take precedence over editable endpoint settings.
+
+Workspace `/run` requests use their saved per-context provider priority plan. Repeated providers are valid when each entry selects a different model. Without a saved plan, the worker uses its default Gemini → Groq → Workers AI chain. Image-generation requests continue to use Workers AI. Conversation logging and Vectorize indexing remain enabled.
+
+Provider keys can be supplied in the settings UI or via the existing managed secret controls (`GEMINI_API_TOKEN`, `GROQ_API_TOKEN`, `OPENROUTER_API_TOKEN`, `OPENAI_API_TOKEN`, `ANTHROPIC_API_TOKEN`, and `HACKCLUB_API_TOKEN`). Existing secret bindings are kept as a migration fallback; new custom provider keys are encrypted in D1. `AI_GATEWAY_AUTH_TOKEN` is created in AI Gateway Settings with the `Run` permission and sent as `cf-aig-authorization` to authenticated gateways.
 
 Every provider request also receives a formatting contract: strict JSON outputs keep their exact schema, while human-readable text uses Markdown, semantic highlight/underline tags, an allowlisted color palette, and LaTeX delimiters. The workspace renderer escapes arbitrary HTML and only renders the supported formatting subset.
 

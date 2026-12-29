@@ -117,17 +117,18 @@ async function handle(request, env, ctx) {
             : mime.includes("wav") ? "wav" : "webm";
           const fd = new FormData();
           fd.append("file", new Blob([bytes], { type: mime }), `audio.${ext}`);
-          fd.append("model", "whisper-large-v3");
+          const speech = groqConfig.request_format?.speech;
+          fd.append("model", speech?.model || "whisper-large-v3");
           if (whisperLang !== "la") fd.append("language", whisperLang);
           fd.append("response_format", "json");
           const gatewayId = env.AI_GATEWAY_WORKSPACE || env.AI_GATEWAY_CHAT || env.GATEWAY_ID;
           const useGateway = groqConfig.cloudflare_managed && env.CLOUDFLARE_ACCOUNT_ID && gatewayId && groqConfig.gateway_route;
-          const base = useGateway
+        const base = useGateway
             ? `https://gateway.ai.cloudflare.com/v1/${env.CLOUDFLARE_ACCOUNT_ID}/${gatewayId}/${groqConfig.gateway_route}`
             : groqConfig.provider_url.replace(/\/$/, "");
-          const headers: Record<string, string> = { Authorization: `Bearer ${groqToken}` };
+          const headers: Record<string, string> = groqToken ? { Authorization: `Bearer ${groqToken}` } : {};
           if (useGateway && env.AI_GATEWAY_AUTH_TOKEN) headers["cf-aig-authorization"] = `Bearer ${env.AI_GATEWAY_AUTH_TOKEN}`;
-          const res = await fetch(base + "/audio/transcriptions", {
+          const res = await fetch(base + (speech?.path || "/audio/transcriptions"), {
             method: "POST",
             headers,
             body: fd,
@@ -135,11 +136,12 @@ async function handle(request, env, ctx) {
             signal: AbortSignal.timeout(60000),
           });
           const data: any = await res.json().catch(() => ({}));
-          await recordRates(env, "groq", "whisper-large-v3", res, data);
+          await recordRates(env, "groq", "whisper-large-v3", res, data, !useGateway);
           if (!res.ok) {
             return Response.json({ ok: false, error: data?.error?.message || `Groq transcription failed (${res.status})` }, { status: 502, headers: JSON_HEADERS });
           }
-          return Response.json({ ok: true, text: String(data?.text || "").trim() }, { headers: JSON_HEADERS });
+          const responseText = String(data?.[speech?.response_path || "text"] || "").trim();
+          return Response.json({ ok: true, text: responseText }, { headers: JSON_HEADERS });
         } catch (e: any) {
           return Response.json({ ok: false, error: e?.message || "Transcription failed" }, { status: 500, headers: JSON_HEADERS });
         }

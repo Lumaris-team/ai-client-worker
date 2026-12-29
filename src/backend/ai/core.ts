@@ -66,7 +66,7 @@ const CHAT_DETAIL_INSTRUCTIONS = {
   detailed: "Give a developed explanation with useful intermediate steps, examples or caveats when they improve understanding.",
 };
 
-function outputInstruction(options = {}) {
+function outputInstruction(options: any = {}) {
   const preferences = options?.chatPreferences;
   if (!preferences || typeof preferences !== "object") return OUTPUT_INSTRUCTION;
   const lines: string[] = [];
@@ -175,6 +175,25 @@ async function fetchWebContext(query) {
     if (t) snippets.push(`- ${title}: ${t}${url ? ` (${url})` : ""}`);
   };
   try {
+    const response = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`, {
+      headers: { "User-Agent": "Lumaris/1.0" }, signal: AbortSignal.timeout(6000), redirect: "error",
+    });
+    if (response.ok) {
+      const html = await response.text();
+      const decode = (value) => String(value || "").replace(/<[^>]*>/g, " ")
+        .replace(/&amp;/gi, "&").replace(/&quot;/gi, '"').replace(/&#39;|&#x27;/gi, "'")
+        .replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&nbsp;/gi, " ")
+        .replace(/\s+/g, " ").trim();
+      const links = [...html.matchAll(/<a\b[^>]*class=["'][^"']*result__a[^"']*["'][^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)];
+      const descriptions = [...html.matchAll(/<a\b[^>]*class=["'][^"']*result__snippet[^"']*["'][^>]*>([\s\S]*?)<\/a>/gi)];
+      for (let i = 0; i < Math.min(links.length, 4); i++) {
+        let link = decode(links[i][1]);
+        try { const parsed = new URL(link, "https://duckduckgo.com"); link = parsed.searchParams.get("uddg") || parsed.toString(); } catch { /* keep source URL */ }
+        push(decode(links[i][2]) || "Web", decode(descriptions[i]?.[1]) || "Résultat de recherche", link);
+      }
+    }
+  } catch { /* Search HTML can be blocked; use the free API and Wikipedia below. */ }
+  try {
     const wiki = await fetch(
       `https://fr.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(q)}&limit=3&namespace=0&format=json&origin=*`,
       { headers: { "User-Agent": "Lumaris/1.0" } }
@@ -261,7 +280,7 @@ async function callGemini(env, { accountId, gatewayId, message, maxTokens, aigHe
     }
   );
   const body: GeminiResponseBody | null = await response.json().catch(() => null);
-  await recordRates(env,"gemini",model,response,body);
+  await recordRates(env,"gemini",model,response,body,!gateway);
   if (!response.ok) {
     return providerFailure("gemini", response.status);
   }
@@ -304,7 +323,7 @@ async function callGroq(env, { accountId, gatewayId, actualModel, message, maxTo
     }
   );
   const body: GroqResponseBody | null = await response.json().catch(() => null);
-  await recordRates(env,"groq",groqModel,response,body);
+  await recordRates(env,"groq",groqModel,response,body,!gateway);
   if (!response.ok) {
     return providerFailure("groq", response.status);
   }
@@ -377,13 +396,20 @@ async function normalizePlanOverride(env, raw) {
   const list = Array.isArray(raw?.providers) ? raw.providers : (Array.isArray(raw) ? raw : null);
   if (!list?.length) return null;
   const known = new Set((await listAIProviders(env)).map((provider) => provider.provider_id));
-  const providers = list.slice(0, 6).map((e) => ({
+  const candidates = list.slice(0, 24).map((e) => ({
     provider: String(e?.provider || "").toLowerCase(),
     model: typeof e?.model === "string" && e.model.length <= 200 ? e.model.trim() : "",
     use_search: e?.use_search === true,
     halt_on_error: e?.halt_on_error === true,
     enabled: e?.enabled !== false,
   })).filter((e) => known.has(e.provider) && e.model);
+  const usedModels = new Set<string>();
+  const providers = candidates.filter((entry) => {
+    const key = `${entry.provider}:${entry.model}`;
+    if (usedModels.has(key)) return false;
+    usedModels.add(key);
+    return true;
+  });
   return providers.length ? { providers } : null;
 }
 
@@ -397,7 +423,7 @@ async function loadContextPlan(env, options) {
     ).bind(userId, `ai.${context}`).first();
     if (!row?.value) return null;
     const plan = JSON.parse(row.value);
-    return Array.isArray(plan?.providers) && plan.providers.length ? plan : null;
+    return Array.isArray(plan?.providers) && plan.providers.length ? await normalizePlanOverride(env, plan) : null;
   } catch {
     return null;
   }
@@ -442,14 +468,14 @@ function workersAiContent(response) {
 async function callExternal(env, kind, model, args) {
   const config = await getAIProvider(env, kind);
   const token = await getProviderToken(env, kind);
-  if (!config || !token) return {ok:false, error:(config?.name || providerRegistry[kind]?.label || kind)+" non configuré"};
+  if (!config || (!token && !config.public_models)) return {ok:false, error:(config?.name || providerRegistry[kind]?.label || kind)+" non configuré"};
   const {accountId,gatewayId,aigHeaders,message,maxTokens,image} = args;
   const instructions = args.instructions || OUTPUT_INSTRUCTION;
   const gateway = config.cloudflare_managed && accountId && gatewayId && config.gateway_route
     ? `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/${config.gateway_route}` : "";
   const headers: Record<string,string> = {"Content-Type":"application/json", ...(gateway ? aigHeaders : {})};
   let url, payload;
-  if (!config.is_builtin) return callCustomProvider(env, config, token, model, args);
+  if (!config.is_builtin || !config.cloudflare_managed) return callCustomProvider(env, config, token, model, args);
   if (config.transport === "anthropic_messages") {
     url = (gateway || config.provider_url).replace(/\/$/, "") + (gateway ? "/v1/messages" : "/messages");
     headers["x-api-key"] = token;
@@ -461,7 +487,7 @@ async function callExternal(env, kind, model, args) {
     payload = {model, max_tokens:maxTokens, system:instructions, messages:[{role:"user",content}]};
   } else if (config.transport === "openai_responses") {
     url = (gateway || config.provider_url).replace(/\/$/, "") + (gateway ? "/responses" : "/responses");
-    headers.Authorization = "Bearer "+token;
+    if (token) headers.Authorization = "Bearer "+token;
     const input = image ? [{role:"user",content:[
       {type:"input_text",text:message},
       {type:"input_image",image_url:`data:${image.mime};base64,${image.data}`}
@@ -469,14 +495,14 @@ async function callExternal(env, kind, model, args) {
     payload = {model, instructions, input, max_output_tokens:maxTokens, store:false};
   } else {
     url = (gateway || config.provider_url).replace(/\/$/, "") + (gateway ? "/chat/completions" : "/chat/completions");
-    headers.Authorization = "Bearer "+token;
+    if (token) headers.Authorization = "Bearer "+token;
     payload = {model, max_tokens:maxTokens, messages:[
       {role:"system",content:instructions},{role:"user",content:chatUserContent(message,image)}
     ]};
   }
   const response = await fetch(url,{method:"POST",headers,body:JSON.stringify(payload),redirect:"error",signal:AbortSignal.timeout(60000)});
   const body:any = await response.json().catch(()=>null);
-  await recordRates(env,kind,model,response,body);
+  await recordRates(env,kind,model,response,body,!gateway);
   if (!response.ok || body?.error) {
     return providerFailure(kind, !response.ok ? response.status : Number(body.error.code) || 502);
   }
@@ -510,27 +536,42 @@ async function callCustomProvider(env, config, token, model, args) {
   const headers: Record<string, string> = {};
   for (const [key, value] of Object.entries(format.headers || {})) {
     if (typeof value !== "string") continue;
+    if (!token && value.includes("{{token}}")) continue;
     headers[key] = value.replace(/\{\{([a-z_]+)\}\}/g, (_match, name) => String(variables[name] ?? ""));
   }
   if (!Object.keys(headers).some((key) => key.toLowerCase() === "content-type")) headers["Content-Type"] = "application/json";
   const body = renderRequestTemplate(format.body || {}, variables);
   const response = await fetch(url, { method:"POST", headers, body:JSON.stringify(body), redirect:"error", signal:AbortSignal.timeout(60000) });
   const raw: any = await response.json().catch(() => null);
-  await recordRates(env, config.provider_id, model, response, raw);
-  if (!response.ok || raw?.error) return providerFailure(config.provider_id, response.status);
+  await recordRates(env, config.provider_id, model, response, raw, true);
+  if (!response.ok || raw?.error) {
+    const failure = providerFailure(config.provider_id, !response.ok ? response.status : Number(raw?.error?.code) || 502);
+    if (!args.diagnose) return failure;
+    let diagnostic = String(raw?.error?.message || raw?.message || JSON.stringify(raw) || failure.error).slice(0, 1200);
+    if (token) diagnostic = diagnostic.replaceAll(token, "[clé masquée]");
+    return { ...failure, diagnostic };
+  }
   const extracted = responseAt(raw, format.response_path || "choices.0.message.content");
   const content = Array.isArray(extracted) ? extracted.map((part) => typeof part === "string" ? part : part?.text || "").join("\n")
     : typeof extracted === "string" ? extracted : extracted?.text;
-  if (typeof content !== "string" || !content.trim()) return { ok:false, error:"Réponse vide ou chemin de réponse incorrect." };
+  if (typeof content !== "string" || !content.trim()) {
+    let diagnostic = `Chemin de réponse incorrect (${format.response_path || "choices.0.message.content"}). Réponse: ${JSON.stringify(raw).slice(0,900)}`;
+    if (token) diagnostic = diagnostic.replaceAll(token, "[clé masquée]");
+    return { ok:false, error:"Réponse vide ou chemin de réponse incorrect.", ...(args.diagnose ? {diagnostic} : {}) };
+  }
   return { ok:true, model, content:content.trim(), raw };
 }
 
 export async function testCustomProvider(env, config, token, model) {
   if (config.cloudflare_managed) throw new Error("Les fournisseurs gérés par Cloudflare sont testés par le routage Cloudflare.");
-  const result = await callCustomProvider(env, config, token, model, {
+  const result: any = await callCustomProvider(env, config, token, model, {
     message: 'Say exactly "ok"', instructions: 'Return exactly the requested text. No punctuation or explanation.', maxTokens: 32,
+    diagnose: true,
   });
-  return { ok: !!result.ok && String(result.content || "").trim() === "ok", response: String(result.content || result.error || "").slice(0, 1200), error: result.ok && String(result.content || "").trim() === "ok" ? "" : (result.error || "La réponse ne correspond pas exactement à ok.") };
+  const passed = !!result.ok && String(result.content || "").trim() === "ok";
+  let response = String(result.content || result.diagnostic || result.error || "").slice(0, 1200);
+  if (token) response = response.replaceAll(token, "[clé masquée]");
+  return { ok: passed, response, error: passed ? "" : (result.error || "La réponse ne correspond pas exactement à ok.") };
 }
 
 async function callPlannedProvider(env, entry, ctxArgs) {
@@ -538,7 +579,7 @@ async function callPlannedProvider(env, entry, ctxArgs) {
   const kind = String(entry?.provider || "").toLowerCase();
   const config = await getAIProvider(env, kind);
   if (!config || !config.enabled) return { ok:false, error:`Fournisseur '${kind}' introuvable ou désactivé.` };
-  if (config.transport === "gemini_generate") {
+  if (kind === "gemini" && config.transport === "gemini_generate") {
     return await callGemini(env, { accountId, gatewayId, message: ctxArgs.message, maxTokens, aigHeaders, model: entry.model, webSearch: !!ctxArgs.webSearch, image: ctxArgs.image, instructions: ctxArgs.instructions });
   }
   if (kind === "groq" && config.transport === "openai_chat") {

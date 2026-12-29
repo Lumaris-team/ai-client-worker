@@ -32,10 +32,10 @@ const CHAT_PREFERENCE_OPTIONS = {
   presentation: ["structured", "simple"],
 };
 
-function normalizeChatPreferences(value) {
-  const raw = value && typeof value === "object" && !Array.isArray(value) ? value : {};
+function normalizeChatPreferences(value: any) {
+  const raw: any = value && typeof value === "object" && !Array.isArray(value) ? value : {};
   const defaults = { style: "balanced", detail: "balanced", language: "auto", presentation: "structured" };
-  const result = {};
+  const result: any = {};
   for (const [key, choices] of Object.entries(CHAT_PREFERENCE_OPTIONS)) {
     result[key] = choices.includes(raw[key]) ? raw[key] : defaults[key];
   }

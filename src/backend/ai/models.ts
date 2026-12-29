@@ -135,7 +135,7 @@ async function catalog(env, provider, includeImages, configOverride = null, toke
 }
 
 export async function discoverProviderModels(env, config, token = "") {
-  return catalog(env, config.provider_id, true, config, token, false);
+  return catalog(env, config.provider_id, true, { ...config, enabled: true }, token, false);
 }
 
 export async function listModels(env, name, includeImages = false) {

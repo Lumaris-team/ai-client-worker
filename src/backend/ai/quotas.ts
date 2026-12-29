@@ -50,6 +50,11 @@ function resetTime(value, now) {
   return Date.parse(value) || undefined;
 }
 
+function valueAt(value: any, path: string) {
+  return String(path || "").split(".").filter(Boolean).reduce((current, part) =>
+    current?.[/^\d+$/.test(part) ? Number(part) : part], value);
+}
+
 export function readRates(provider, headers: Headers, body: any, now = Date.now()) {
   const rates = [];
   const claude = provider === "anthropic";
@@ -96,8 +101,8 @@ async function cacheKey(env, provider, model) {
   return "https://lumaris-quota.internal/v1/"+Array.from(hash,b=>b.toString(16).padStart(2,"0")).join("");
 }
 
-export async function recordRates(env, provider, model, response, body) {
-  if (response?.ok) {
+export async function recordRates(env, provider, model, response, body, countDirectUsage = true) {
+  if (countDirectUsage && response?.ok) {
     const usage = body?.usage || body?.usageMetadata || {};
     const input = numeric(usage.prompt_tokens ?? usage.input_tokens ?? usage.promptTokenCount) || 0;
     const output = numeric(usage.completion_tokens ?? usage.output_tokens ?? usage.candidatesTokenCount) || 0;
@@ -141,26 +146,32 @@ export async function modelQuota(env, provider, model) {
   if (!rates.length) lines.unshift("Quota du modèle non communiqué");
   else lines.push("Dernière réponse du fournisseur · limites potentiellement partagées");
   let budget;
-  if (config.quota_url && token) {
+  if (config.quota_url && (token || config.public_models)) {
     try {
       const url = new URL(config.quota_url);
-      const headers = config.transport === "anthropic_messages"
-        ? { "x-api-key": token, "anthropic-version": "2023-06-01" }
-        : { Authorization: "Bearer " + token };
-      const res = await fetch(url,{
+      const headers: Record<string,string> = {};
+      for (const [name, raw] of Object.entries(config.request_format?.headers || {})) {
+        if (typeof raw !== "string") continue;
+        if (!token && raw.includes("{{token}}")) continue;
+        headers[name] = raw.replaceAll("{{token}}", token).replaceAll("{{model}}", model);
+      }
+      const res = await fetch(url.toString(),{
         headers,signal:AbortSignal.timeout(4500),redirect:"error"
       });
       const body:any = res.ok ? await res.json() : null;
-      const data:any = provider === "openrouter" ? body?.data : body;
-      const limit = numeric(data?.limit ?? data?.limit_total);
-      const remaining = numeric(data?.limit_remaining);
+      const format = config.request_format?.quota;
+      const data:any = format?.response_path ? valueAt(body, format.response_path) : provider === "openrouter" ? body?.data : body;
+      const limit = numeric(format?.limit_path ? valueAt(data, format.limit_path) : data?.limit ?? data?.limit_total);
+      const remaining = numeric(format?.remaining_path ? valueAt(data, format.remaining_path) : data?.limit_remaining);
       if (limit != null || remaining != null) {
-        const reset = ["daily","weekly","monthly"].includes(data.limit_reset) ? data.limit_reset : undefined;
-        budget = {scope:"key",unit:"USD",limit,remaining,...(reset ? {reset} : {})};
+        const resetValue = format?.reset_path ? valueAt(data, format.reset_path) : data?.limit_reset;
+        const reset = ["daily","weekly","monthly"].includes(resetValue) ? resetValue : undefined;
+        const unit = String(format?.unit || "USD").slice(0,12);
+        budget = {scope:"key",unit,limit,remaining,...(reset ? {reset} : {})};
         const period = {daily:"jour", weekly:"semaine", monthly:"mois"}[reset];
         const amount = remaining != null
-          ? fmt.format(remaining)+(limit != null ? " / "+fmt.format(limit) : "")+" USD restants"
-          : "plafond "+fmt.format(limit)+" USD";
+          ? fmt.format(remaining)+(limit != null ? " / "+fmt.format(limit) : "")+` ${unit} restants`
+          : "plafond "+fmt.format(limit)+` ${unit}`;
         lines.push("Clé partagée · "+amount+(period ? " · par "+period : ""));
       } else if (provider === "hackclub" && numeric(data?.totalTokens) != null) {
         lines.push("Usage cumulé de la clé · " + fmt.format(data.totalTokens) + " tokens");
@@ -176,6 +187,8 @@ export async function listProviderUsage(env) {
     name: provider.name,
     cloudflareGateway: provider.cloudflare_managed,
     gatewayRoute: provider.gateway_route,
+    gatewayConfigured: !!(provider.cloudflare_managed && env.CLOUDFLARE_ACCOUNT_ID &&
+      (env.AI_GATEWAY_WORKSPACE || env.AI_GATEWAY_CHAT || env.GATEWAY_ID) && provider.gateway_route),
     quotaUrl: provider.quota_url,
     modelCount: provider.models.length,
     tokenConfigured: !!(await getProviderToken(env, provider.provider_id)),
@@ -184,12 +197,13 @@ export async function listProviderUsage(env) {
 
 export async function todayDirectProviderUsage(env) {
   try {
-    const rows = await env.SETTINGS_DB.prepare(`SELECT provider_id, SUM(requests) AS requests,
+    const rows = await env.SETTINGS_DB.prepare(`SELECT provider_id, model, SUM(requests) AS requests,
       SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens
-      FROM ai_provider_usage_daily WHERE usage_date = ? GROUP BY provider_id`)
+      FROM ai_provider_usage_daily WHERE usage_date = ? GROUP BY provider_id,model`)
       .bind(new Date().toISOString().slice(0,10)).all();
     return (rows?.results || []).map((row) => ({
       provider: String(row.provider_id), requests: Number(row.requests) || 0,
+      model: String(row.model || "unknown"),
       inputTokens: Number(row.input_tokens) || 0, outputTokens: Number(row.output_tokens) || 0,
       totalTokens: (Number(row.input_tokens) || 0) + (Number(row.output_tokens) || 0), resetAt: new Date(`${new Date().toISOString().slice(0,10)}T00:00:00.000Z`).getTime() + 86400000,
     }));

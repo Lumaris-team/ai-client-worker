@@ -9,6 +9,8 @@ export type RequestFormat = {
   models_path?: string;
   model_id_path?: string;
   model_name_path?: string;
+  speech?: { path: string; model: string; response_path: string };
+  quota?: { response_path?: string; limit_path?: string; remaining_path?: string; reset_path?: string; unit?: string };
 };
 
 export type AIProviderConfig = {
@@ -64,7 +66,7 @@ const BUILTIN: Record<string, Omit<AIProviderConfig, "models" | "default_paramet
     models_url: "https://api.groq.com/openai/v1/models", quota_url: "",
     transport: "openai_chat", supports_reasoning: true, supports_web_search: false,
     gateway_route: "groq",
-    request_format: { ...chatFormat }, is_builtin: true, cloudflare_managed: true, enabled: true, public_models: false,
+    request_format: { ...chatFormat, speech: { path: "/audio/transcriptions", model: "whisper-large-v3", response_path: "text" } }, is_builtin: true, cloudflare_managed: true, enabled: true, public_models: false,
   },
   openrouter: {
     provider_id: "openrouter", name: "OpenRouter", provider_url: "https://openrouter.ai/api/v1",
@@ -159,7 +161,7 @@ export function defaultProvider(id: string): AIProviderConfig | null {
   return config;
 }
 
-export async function listAIProviders(env: any): Promise<AIProviderConfig[]> {
+export async function listAIProviders(env: any, includeDisabled = false): Promise<AIProviderConfig[]> {
   const db = env.SETTINGS_DB;
   const rows: any[] = [];
   if (db?.prepare) {
@@ -169,7 +171,7 @@ export async function listAIProviders(env: any): Promise<AIProviderConfig[]> {
   const byId = new Map(rows.map((row) => [String(row.provider_id), fromRow(row)]));
   for (const id of Object.keys(BUILTIN)) if (!byId.has(id)) byId.set(id, defaultProvider(id)!);
   byId.set("workers", WORKERS);
-  return [...byId.values()].filter((provider) => provider.enabled);
+  return [...byId.values()].filter((provider) => includeDisabled || provider.enabled);
 }
 
 export async function getAIProvider(env: any, id: string): Promise<AIProviderConfig | null> {
@@ -224,7 +226,7 @@ export function normalizeCustomProvider(input: any, id = ""): AIProviderConfig {
     transport: request.protocol, gateway_route: "", supports_reasoning: input?.supports_reasoning === true,
     supports_web_search: input?.supports_web_search === true, request_format: request,
     default_parameters: {}, models: [], is_builtin: false, cloudflare_managed: false,
-    enabled: true, public_models: input?.public_models === true,
+    enabled: input?.enabled !== false, public_models: input?.public_models === true,
   };
 }
 
