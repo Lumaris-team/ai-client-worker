@@ -77,6 +77,19 @@
   ],
 
   // Observability
+  // Queue consumer — crons-client-worker enqueues the daily AI-model
+  // availability check; it runs here so client traffic stays first.
+  "queues": {
+    "consumers": [
+      {
+        "queue": "lumaris-cron-ai",
+        "max_batch_size": 1,
+        "max_retries": 2,
+        "max_concurrency": 1
+      }
+    ]
+  },
+
   "observability": {
     "enabled": true,
     "head_sampling_rate": 1,

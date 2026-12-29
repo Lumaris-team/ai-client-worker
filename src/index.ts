@@ -25,7 +25,8 @@ import { listModels } from "./backend/ai/models.js";
 import { AIProviderAdmin } from "./backend/ai/provider_admin.js";
 import { getAIProvider, getProviderToken } from "./backend/ai/provider_config.js";
 import { recordRates } from "./backend/ai/quotas.js";
-import { logInfo, logError, errMsg } from "./log.js";
+import { checkAiModels } from "./backend/ai/model_watch.js";
+import { job, logInfo, logError, errMsg } from "./log.js";
 
 const JSON_HEADERS = { "Content-Type": "application/json", "Cache-Control":"no-store" };
 
@@ -231,6 +232,27 @@ export default {
         { error: "service_unavailable" },
         { status: 500, headers: JSON_HEADERS }
       );
+    }
+  },
+
+  // Queue consumer — crons-client-worker enqueues {job:"check-models"} for
+  // the daily AI-model availability check. Runs off the request path so
+  // client traffic always takes precedence.
+  async queue(batch, env) {
+    for (const message of batch.messages) {
+      const body: any = message.body;
+      if (body?.job !== "check-models") {
+        message.ack();
+        continue;
+      }
+      try {
+        const result = await job("queue-check-models", () => checkAiModels(env));
+        logInfo("ai.queue.done", result);
+        message.ack();
+      } catch (e) {
+        logError("ai.queue.failed", { job: body?.job, error: errMsg(e) });
+        message.retry();
+      }
     }
   },
 };
