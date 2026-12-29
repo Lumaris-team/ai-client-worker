@@ -216,7 +216,7 @@ export async function fetchGatewayLogs(env, options: any = {}) {
 }
 
 // Parse Gateway logs to extract conversations
-export async function parseConversationsFromLogs(logs, env = null) {
+export async function parseConversationsFromLogs(logs, env = null, userId = null) {
   const conversations = new Map();
   
   // Get list of deleted conversations to filter them out (legacy tombstones)
@@ -254,6 +254,13 @@ export async function parseConversationsFromLogs(logs, env = null) {
       if (!conversationId) {
         continue;
       }
+
+      // Gateway logs are shared by all account workers. New entries carry the
+      // opaque account subject; never expose another account's conversation
+      // through an account-scoped endpoint. Legacy entries without a subject
+      // remain available only to the old unfiltered AI conversations route.
+      if (userId && metadata.userId && metadata.userId !== userId) continue;
+      if (userId && !metadata.userId) continue;
       
       // Skip deleted conversations
       if (deletedConversationIds.includes(conversationId)) {
@@ -271,6 +278,11 @@ export async function parseConversationsFromLogs(logs, env = null) {
       }
       
       const conversation = conversations.get(conversationId);
+
+      if (new Date(timestamp).getTime() >= new Date(conversation.lastPromptDate).getTime()) {
+        conversation.lastPromptDate = timestamp;
+        conversation.lastMessageAt = timestamp;
+      }
       
       conversation.messageCount++;
       
@@ -308,7 +320,7 @@ export async function parseConversationsFromLogs(logs, env = null) {
 
 // Get conversations list with pagination — merges logs from every configured
 // gateway so chapter Q&A (workspace gateway) shows up next to AI page chats.
-export async function getConversations(env, limit = 100, offset = 0) {
+export async function getConversations(env, limit = 100, offset = 0, userId = null) {
   const perPage = 50;
   const neededPages = Math.min(5, Math.max(1, Math.ceil((offset + limit) / perPage)));
 
@@ -323,7 +335,7 @@ export async function getConversations(env, limit = 100, offset = 0) {
     }
   }
 
-  const conversations = await parseConversationsFromLogs(allLogs, env);
+  const conversations = await parseConversationsFromLogs(allLogs, env, userId);
   const sliced = conversations.slice(offset, offset + limit);
 
   return {
@@ -334,7 +346,7 @@ export async function getConversations(env, limit = 100, offset = 0) {
 }
 
 // Get specific conversation with messages
-export async function getConversationMessages(env, conversationId, limit = 100, offset = 0) {
+export async function getConversationMessages(env, conversationId, limit = 100, offset = 0, userId = null) {
   if (!conversationId) {
     return { messages: [], error: "invalid_conversation_id", hasMore: false };
   }
@@ -381,6 +393,7 @@ export async function getConversationMessages(env, conversationId, limit = 100, 
     if (metadata.conversationId !== conversationId) {
       return null;
     }
+    if (userId && (!metadata.userId || metadata.userId !== userId)) return null;
     
     if (!metadata.messageRole || !metadata.messageContent) {
       return null;

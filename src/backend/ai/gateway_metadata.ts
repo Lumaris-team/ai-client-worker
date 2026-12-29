@@ -97,6 +97,12 @@ export async function getGatewayMetadata(env, conversationId, conversationName, 
     const metadata = {
       conversationId: conversationId || null,
       conversationName: conversationName || null,
+      // Keep conversations scoped to the authenticated Lumaris account.  The
+      // Gateway log store is shared by the worker, so this value is used by
+      // the account-facing conversation endpoints and is never displayed.
+      ...(typeof extras?.userId === "string" && extras.userId.trim()
+        ? { userId: extras.userId.slice(0, 180) }
+        : {}),
       timestamp: userTimestamp || new Date().toISOString(),
       messageRole: role,
       messageContent: prompt,
@@ -138,6 +144,9 @@ export async function getGatewayMetadata(env, conversationId, conversationName, 
         metadata: {
           conversationId: conversationId || generateConversationId(),
           conversationName: conversationName || "New Conversation",
+          ...(typeof extras?.userId === "string" && extras.userId.trim()
+            ? { userId: extras.userId.slice(0, 180) }
+            : {}),
           timestamp: new Date().toISOString(),
           messageRole: role,
           messageContent: prompt,

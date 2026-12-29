@@ -129,14 +129,16 @@ export async function AIfunction(env, subpath, method, headers, body, request, c
     const conversationId = parts[1];
     const limit = parseInt(new URL(request.url || "").searchParams.get("limit") || "100");
     const offset = parseInt(new URL(request.url || "").searchParams.get("offset") || "0");
-    const { messages, error, hasMore } = await getConversationMessages(env, conversationId, limit, offset);
+    const userId = new URL(request.url || "").searchParams.get("user_id") || null;
+    const { messages, error, hasMore } = await getConversationMessages(env, conversationId, limit, offset, userId);
     return { conversationId, messages, hasMore, error };
   }
 
   if (parts[0] === "conversations" && method === "GET") {
     const limit = parseInt(new URL(request.url || "").searchParams.get("limit") || "100");
     const offset = parseInt(new URL(request.url || "").searchParams.get("offset") || "0");
-    const { conversations, error, hasMore } = await getConversations(env, limit, offset);
+    const userId = new URL(request.url || "").searchParams.get("user_id") || null;
+    const { conversations, error, hasMore } = await getConversations(env, limit, offset, userId);
     return {
       conversations,
       hasMore,
