@@ -1,7 +1,8 @@
 // Using Cloudflare Gateway AI for storage via logs API
 import { deleteMessageLogs, getConversationTail } from "./gateway_logs.js";
 import { indexConversationExchange } from "./vectorize.js";
-import { providers as providerRegistry, providerToken, recordRates } from "./quotas.js";
+import { providers as providerRegistry, recordRates } from "./quotas.js";
+import { getAIProvider, getProviderToken, listAIProviders } from "./provider_config.js";
 import { normalizeCfModel } from "./models.js";
 import { logWarn, logError, errMsg } from "../../log.js";
 
@@ -207,7 +208,7 @@ async function fetchWebContext(query) {
 function providerFailure(kind, status) {
   const title = status === 429 ? "Limite atteinte" : status === 402 ? "Crédits insuffisants" :
     [401,403].includes(status) ? "Accès refusé" : "Requête refusée";
-  return {ok:false, error:`${title} · ${providerRegistry[kind].label} (${status})`};
+  return {ok:false, error:`${title} · ${providerRegistry[kind]?.label || kind} (${status})`};
 }
 
 function groqAssistantContent(body) {
@@ -231,15 +232,18 @@ function geminiAssistantContent(body) {
 // and Workers AI is the final fallback when all external providers fail.
 async function callGemini(env, { accountId, gatewayId, message, maxTokens, aigHeaders, model = GEMINI_MODEL, webSearch = false, image = null, instructions = OUTPUT_INSTRUCTION }) {
   if (!/^[a-zA-Z0-9._-]+$/.test(model)) return {ok:false,error:"Identifiant Gemini invalide"};
-  const gateway = accountId && gatewayId;
-  const base = gateway ? `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/google-ai-studio` : "https://generativelanguage.googleapis.com";
+  const config = await getAIProvider(env, "gemini");
+  const token = await getProviderToken(env, "gemini");
+  if (!token || !config) return { ok:false, error:"Gemini non configuré" };
+  const gateway = config.cloudflare_managed && accountId && gatewayId && config.gateway_route;
+  const base = gateway ? `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/${config.gateway_route}` : config.provider_url;
   const response = await fetch(
     `${base}/v1beta/models/${model}:generateContent`,
     {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "x-goog-api-key": providerToken(env,"gemini"),
+        "x-goog-api-key": token,
         ...(gateway ? aigHeaders : {}),
       },
       body: JSON.stringify({
@@ -276,13 +280,16 @@ async function callGroq(env, { accountId, gatewayId, actualModel, message, maxTo
   // reject image_url parts, so reroute to Llama 4 Scout unless the caller
   // already picked a vision model.
   const groqModel = image && !groqModelOverride ? groqVisionModel(requested) : requested;
-  const gateway = accountId && gatewayId;
+  const config = await getAIProvider(env, "groq");
+  const token = await getProviderToken(env, "groq");
+  if (!token || !config) return { ok:false, error:"Groq non configuré" };
+  const gateway = config.cloudflare_managed && accountId && gatewayId && config.gateway_route;
   const response = await fetch(
-    gateway ? `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/groq/chat/completions` : "https://api.groq.com/openai/v1/chat/completions",
+    gateway ? `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/${config.gateway_route}/chat/completions` : config.provider_url.replace(/\/$/, "") + "/chat/completions",
     {
       method: "POST",
       headers: {
-        "Authorization": `Bearer ${providerToken(env,"groq")}`,
+        "Authorization": `Bearer ${token}`,
         "Content-Type": "application/json",
         ...(gateway ? aigHeaders : {}),
       },
@@ -366,16 +373,17 @@ const SEARCH_INSTANCES = ["lumaris-subjects", "lumaris-learning", "lumaris-timet
 
 // Per-call provider plan override (LumaQuiz written-answer grading picks its
 // grader at quiz creation). Same shape as a stored plan; sanitized here.
-function normalizePlanOverride(raw) {
+async function normalizePlanOverride(env, raw) {
   const list = Array.isArray(raw?.providers) ? raw.providers : (Array.isArray(raw) ? raw : null);
   if (!list?.length) return null;
+  const known = new Set((await listAIProviders(env)).map((provider) => provider.provider_id));
   const providers = list.slice(0, 6).map((e) => ({
     provider: String(e?.provider || "").toLowerCase(),
     model: typeof e?.model === "string" && e.model.length <= 200 ? e.model.trim() : "",
     use_search: e?.use_search === true,
     halt_on_error: e?.halt_on_error === true,
     enabled: e?.enabled !== false,
-  })).filter((e) => Object.hasOwn(providerRegistry,e.provider) && e.model);
+  })).filter((e) => known.has(e.provider) && e.model);
   return providers.length ? { providers } : null;
 }
 
@@ -432,15 +440,18 @@ function workersAiContent(response) {
 // Fixed provider paths keep credentials on their own upstream. When a
 // gateway is configured, preserve conversation metadata and account logging.
 async function callExternal(env, kind, model, args) {
-  const token = providerToken(env, kind);
-  if (!token) return {ok:false, error:providerRegistry[kind].label+" non configuré"};
+  const config = await getAIProvider(env, kind);
+  const token = await getProviderToken(env, kind);
+  if (!config || !token) return {ok:false, error:(config?.name || providerRegistry[kind]?.label || kind)+" non configuré"};
   const {accountId,gatewayId,aigHeaders,message,maxTokens,image} = args;
   const instructions = args.instructions || OUTPUT_INSTRUCTION;
-  const gateway = accountId && gatewayId ? `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}` : "";
+  const gateway = config.cloudflare_managed && accountId && gatewayId && config.gateway_route
+    ? `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/${config.gateway_route}` : "";
   const headers: Record<string,string> = {"Content-Type":"application/json", ...(gateway ? aigHeaders : {})};
   let url, payload;
-  if (kind === "anthropic") {
-    url = (gateway ? gateway+"/anthropic" : "https://api.anthropic.com")+"/v1/messages";
+  if (!config.is_builtin) return callCustomProvider(env, config, token, model, args);
+  if (config.transport === "anthropic_messages") {
+    url = (gateway || config.provider_url).replace(/\/$/, "") + (gateway ? "/v1/messages" : "/messages");
     headers["x-api-key"] = token;
     headers["anthropic-version"] = "2023-06-01";
     const content = image ? [
@@ -448,47 +459,89 @@ async function callExternal(env, kind, model, args) {
       {type:"text",text:message}
     ] : message;
     payload = {model, max_tokens:maxTokens, system:instructions, messages:[{role:"user",content}]};
-  } else {
+  } else if (config.transport === "openai_responses") {
+    url = (gateway || config.provider_url).replace(/\/$/, "") + (gateway ? "/responses" : "/responses");
     headers.Authorization = "Bearer "+token;
-    if (kind === "openai") {
-      url = (gateway ? gateway+"/openai" : "https://api.openai.com/v1")+"/responses";
-      const input = image ? [{role:"user",content:[
-        {type:"input_text",text:message},
-        {type:"input_image",image_url:`data:${image.mime};base64,${image.data}`}
-      ]}] : message;
-      payload = {model, instructions, input, max_output_tokens:maxTokens, store:false};
-    } else {
-      url = (gateway ? gateway+"/openrouter" : "https://openrouter.ai/api/v1")+"/chat/completions";
-      payload = {model, max_tokens:maxTokens, messages:[
-        {role:"system",content:instructions},{role:"user",content:chatUserContent(message,image)}
-      ]};
-    }
+    const input = image ? [{role:"user",content:[
+      {type:"input_text",text:message},
+      {type:"input_image",image_url:`data:${image.mime};base64,${image.data}`}
+    ]}] : message;
+    payload = {model, instructions, input, max_output_tokens:maxTokens, store:false};
+  } else {
+    url = (gateway || config.provider_url).replace(/\/$/, "") + (gateway ? "/chat/completions" : "/chat/completions");
+    headers.Authorization = "Bearer "+token;
+    payload = {model, max_tokens:maxTokens, messages:[
+      {role:"system",content:instructions},{role:"user",content:chatUserContent(message,image)}
+    ]};
   }
-  const response = await fetch(url,{method:"POST",headers,body:JSON.stringify(payload)});
+  const response = await fetch(url,{method:"POST",headers,body:JSON.stringify(payload),redirect:"error",signal:AbortSignal.timeout(60000)});
   const body:any = await response.json().catch(()=>null);
   await recordRates(env,kind,model,response,body);
   if (!response.ok || body?.error) {
     return providerFailure(kind, !response.ok ? response.status : Number(body.error.code) || 502);
   }
-  const content = kind === "anthropic" ? body?.content?.filter(p=>p.type==="text").map(p=>p.text).join("\n")
-    : kind === "openai" ? body?.output?.flatMap(o=>o.content || []).filter(p=>p.type==="output_text").map(p=>p.text).join("\n")
+  const content = config.transport === "anthropic_messages" ? body?.content?.filter(p=>p.type==="text").map(p=>p.text).join("\n")
+    : config.transport === "openai_responses" ? body?.output?.flatMap(o=>o.content || []).filter(p=>p.type==="output_text").map(p=>p.text).join("\n")
     : body?.choices?.[0]?.message?.content;
   if (typeof content !== "string" || !content.trim()) return {ok:false,error:"Réponse vide du fournisseur."};
   return {ok:true, model, content:content.trim(), raw:body};
 }
 
+function renderRequestTemplate(value, variables) {
+  if (Array.isArray(value)) return value.map((item) => renderRequestTemplate(item, variables));
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, renderRequestTemplate(item, variables)]));
+  if (typeof value !== "string") return value;
+  const exact = /^\{\{([a-z_]+)\}\}$/.exec(value);
+  if (exact) return variables[exact[1]] ?? "";
+  return value.replace(/\{\{([a-z_]+)\}\}/g, (_match, key) => String(variables[key] ?? ""));
+}
+
+function responseAt(value, path) {
+  return String(path || "").split(".").filter(Boolean).reduce((item, part) => item?.[/^\d+$/.test(part) ? Number(part) : part], value);
+}
+
+async function callCustomProvider(env, config, token, model, args) {
+  const format = config.request_format || {};
+  const requestPath = String(format.path || "");
+  if (!requestPath.startsWith("/") || requestPath.startsWith("//")) return { ok:false, error:"Chemin de requête invalide." };
+  const url = config.provider_url.replace(/\/$/, "") + requestPath.replace(/\{\{model\}\}/g, encodeURIComponent(model));
+  const variables = { model, token, system: args.instructions || OUTPUT_INSTRUCTION, prompt: args.message,
+    max_tokens: Number(args.maxTokens) || 512 };
+  const headers: Record<string, string> = {};
+  for (const [key, value] of Object.entries(format.headers || {})) {
+    if (typeof value !== "string") continue;
+    headers[key] = value.replace(/\{\{([a-z_]+)\}\}/g, (_match, name) => String(variables[name] ?? ""));
+  }
+  if (!Object.keys(headers).some((key) => key.toLowerCase() === "content-type")) headers["Content-Type"] = "application/json";
+  const body = renderRequestTemplate(format.body || {}, variables);
+  const response = await fetch(url, { method:"POST", headers, body:JSON.stringify(body), redirect:"error", signal:AbortSignal.timeout(60000) });
+  const raw: any = await response.json().catch(() => null);
+  await recordRates(env, config.provider_id, model, response, raw);
+  if (!response.ok || raw?.error) return providerFailure(config.provider_id, response.status);
+  const extracted = responseAt(raw, format.response_path || "choices.0.message.content");
+  const content = Array.isArray(extracted) ? extracted.map((part) => typeof part === "string" ? part : part?.text || "").join("\n")
+    : typeof extracted === "string" ? extracted : extracted?.text;
+  if (typeof content !== "string" || !content.trim()) return { ok:false, error:"Réponse vide ou chemin de réponse incorrect." };
+  return { ok:true, model, content:content.trim(), raw };
+}
+
+export async function testCustomProvider(env, config, token, model) {
+  if (config.cloudflare_managed) throw new Error("Les fournisseurs gérés par Cloudflare sont testés par le routage Cloudflare.");
+  const result = await callCustomProvider(env, config, token, model, {
+    message: 'Say exactly "ok"', instructions: 'Return exactly the requested text. No punctuation or explanation.', maxTokens: 32,
+  });
+  return { ok: !!result.ok && String(result.content || "").trim() === "ok", response: String(result.content || result.error || "").slice(0, 1200), error: result.ok && String(result.content || "").trim() === "ok" ? "" : (result.error || "La réponse ne correspond pas exactement à ok.") };
+}
+
 async function callPlannedProvider(env, entry, ctxArgs) {
   const { accountId, gatewayId, maxTokens, aigHeaders, actualModel } = ctxArgs;
   const kind = String(entry?.provider || "").toLowerCase();
-  if (["openai","anthropic","openrouter"].includes(kind)) {
-    return callExternal(env,kind,entry.model,ctxArgs);
-  }
-  if (kind === "gemini") {
-    if (!providerToken(env,"gemini")) return { ok: false, error: "GEMINI_API_TOKEN not configured" };
+  const config = await getAIProvider(env, kind);
+  if (!config || !config.enabled) return { ok:false, error:`Fournisseur '${kind}' introuvable ou désactivé.` };
+  if (config.transport === "gemini_generate") {
     return await callGemini(env, { accountId, gatewayId, message: ctxArgs.message, maxTokens, aigHeaders, model: entry.model, webSearch: !!ctxArgs.webSearch, image: ctxArgs.image, instructions: ctxArgs.instructions });
   }
-  if (kind === "groq") {
-    if (!providerToken(env,"groq")) return { ok: false, error: "GROQ_API_TOKEN not configured" };
+  if (kind === "groq" && config.transport === "openai_chat") {
     return await callGroq(env, { accountId, gatewayId, actualModel, message: ctxArgs.message, maxTokens, aigHeaders, groqModel: entry.model, image: ctxArgs.image, instructions: ctxArgs.instructions });
   }
   if (kind === "workers" || kind === "workers_ai" || kind === "workers-ai") {
@@ -499,7 +552,7 @@ async function callPlannedProvider(env, entry, ctxArgs) {
       instructions: ctxArgs.instructions,
     });
   }
-  return { ok: false, error: `Unknown provider '${entry?.provider}'` };
+  return callExternal(env,kind,entry.model,ctxArgs);
 }
 
 // ---------- Historique de conversation ----------
@@ -675,7 +728,7 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
   // User-configured provider plan for this AI context (settings → workspace).
   // When present it replaces the default Gemini → Groq → Workers AI chain.
   // A caller-supplied plan override (e.g. LumaQuiz grader choice) wins over it.
-  const overridePlan = normalizePlanOverride(options?.plan);
+  const overridePlan = await normalizePlanOverride(env, options?.plan);
   if (options?.plan && !overridePlan) return { ok:false, error:"Plan de modèles invalide." };
   // Image-generation models must run through their native image endpoint;
   // a text-provider plan cannot render them and would silently replace the
@@ -703,7 +756,7 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
 
     const maxTokens = options.maxTokens || 512;
     const providers = [];
-    if (providerToken(env,"gemini")) {
+    if (await getProviderToken(env,"gemini")) {
       providers.push({
         name: "Gemini",
         call: async () => callGemini(env, {
@@ -713,7 +766,7 @@ export async function callModel(env, model, prompt, options: any = {}, gatewayMe
     } else {
       logWarn("ai.provider.skipped", { provider: "gemini", reason: "token_missing" });
     }
-    if (providerToken(env,"groq")) {
+    if (await getProviderToken(env,"groq")) {
       providers.push({
         name: "Groq",
         call: async () => callGroq(env, {

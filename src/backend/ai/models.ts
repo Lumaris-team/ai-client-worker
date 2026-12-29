@@ -1,30 +1,33 @@
-import { catalogLimits, providerToken, providers } from "./quotas.js";
+import { catalogLimits, providers } from "./quotas.js";
+import { getAIProvider, getProviderToken, listAIProviders } from "./provider_config.js";
 
 export function normalizeCfModel(id: unknown): string {
   return String(id || "").trim().replace(/^(@cf\/)+/, "@cf/");
 }
 
-// Prefix only when crossing the unified chat API. Workspace plans already
-// carry a provider field, and keep the original ID returned by the API.
 export function chatId(provider, id) {
   return provider === "workers" ? id : provider + ":" + id;
 }
 export function splitChatId(id) {
-  const match = /^(openai|openrouter|anthropic|groq|gemini):(.+)$/.exec(id);
-  return match ? {provider:match[1], model:match[2]} : null;
+  const match = /^([a-z0-9][a-z0-9_-]{0,59}):(.+)$/i.exec(String(id || ""));
+  return match ? { provider: match[1].toLowerCase(), model: match[2] } : null;
+}
+
+function valueAt(object, path) {
+  return String(path || "").split(".").filter(Boolean).reduce((value, part) => value?.[/^\d+$/.test(part) ? Number(part) : part], object);
 }
 
 function modelInfo(provider, m, includeImages) {
   let id = String(m?.id || "").trim();
-  let label = m?.display_name || id;
+  let label = m?.display_name || m?.name || id;
   let type = "text-generation";
-  if (m?.active === false || m?.deprecated === true) return null;
+  if (m?.active === false || m?.deprecated === true || m?.lifecycle === "retired") return null;
   switch (provider) {
     case "workers": {
       id = normalizeCfModel(m?.name);
       if (!id.startsWith("@")) id = "@cf/" + id;
-      label = id.replace(/^@cf\//,"");
-      const task = String(m?.task?.name || m?.task || m?.type || "").toLowerCase().replaceAll(" ","-");
+      label = id.replace(/^@cf\//, "");
+      const task = String(m?.task?.name || m?.task || m?.type || "").toLowerCase().replaceAll(" ", "-");
       if (!label || /deprecated|no longer available/i.test(m.description || "") ||
           /embed|rerank|whisper|guard|moderation|lora|adapter|safety/i.test(id)) return null;
       if (/text-to-image|image-generation/.test(task) || (!task && /flux|stable-diffusion/i.test(id))) {
@@ -36,7 +39,7 @@ function modelInfo(provider, m, includeImages) {
     }
     case "gemini":
       if (!m?.supportedGenerationMethods?.includes("generateContent")) return null;
-      id = String(m.name || "").replace(/^models\//,"");
+      id = String(m.name || "").replace(/^models\//, "");
       if (/tts|image-generation|native-audio/.test(id)) return null;
       label = m.displayName || id;
       break;
@@ -47,86 +50,131 @@ function modelInfo(provider, m, includeImages) {
       if (m.type && m.type !== "model") return null;
       break;
     case "openai":
-      // /v1/models also advertises transcription, embedding and realtime APIs.
       if (!/^(?:ft:)?(?:gpt-|chatgpt-|o\d)/.test(id) ||
         /audio|realtime|image|transcribe|tts|embedding|instruct|search-preview|deep-research|moderation/.test(id)) return null;
       break;
     case "openrouter":
+    case "hackclub":
       if (m.architecture?.output_modalities && !m.architecture.output_modalities.includes("text")) return null;
       if (m.architecture?.input_modalities && !m.architecture.input_modalities.includes("text")) return null;
-      label = m.name || id;
       break;
   }
   if (!id || id.length > 200) return null;
-  return {id, label:String(label), provider, type, description:String(m.description || "").slice(0,200),
-    ...catalogLimits(m)};
+  return { id, label: String(label || id), provider, type, description: String(m.description || "").slice(0, 200), ...catalogLimits(m) };
 }
 
-async function catalog(env, provider, includeImages) {
-  const key = providerToken(env,provider);
-  if (!key || (provider === "workers" && (!env.AI || !env.CLOUDFLARE_ACCOUNT_ID))) {
-    return {ok:false, provider, error:providers[provider].label+" non configuré", models:[]};
-  }
-  const urls = {
-    workers:"https://api.cloudflare.com/client/v4/accounts/"+env.CLOUDFLARE_ACCOUNT_ID+"/ai/models/search?per_page=100",
-    gemini:"https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
-    groq:"https://api.groq.com/openai/v1/models",
-    anthropic:"https://api.anthropic.com/v1/models?limit=100",
-    openai:"https://api.openai.com/v1/models",
-    openrouter:"https://openrouter.ai/api/v1/models/user",
-  };
-  const url = new URL(urls[provider]);
-  const headers: Record<string,string> = provider === "anthropic" ? {"x-api-key":key,"anthropic-version":"2023-06-01"}
-    : provider === "gemini" ? {"x-goog-api-key":key} : {Authorization:"Bearer "+key};
-  const seen = new Map();
-  const signal = AbortSignal.timeout(9000);
-  for (let page=1; page<=20; page++) {
-    const response = await fetch(url.toString(), {headers, signal});
-    if (!response.ok) throw new Error(String(response.status));
-    const data:any = await response.json();
-    const rows = provider === "workers" ? data.result?.items ?? data.result :
-      provider === "gemini" ? data.models : data.data;
-    if (!Array.isArray(rows) || data.success === false) throw new Error("format");
-    for (const row of rows) {
-      const item = row && modelInfo(provider,row,includeImages);
-      if (item) seen.set(item.id,item);
+function catalogHeaders(config, token) {
+  const headers: Record<string, string> = {};
+  const template = config.request_format?.headers || {};
+  for (const [key, value] of Object.entries(template)) {
+    if (typeof value === "string") {
+      if (!token && value.includes("{{token}}")) continue;
+      headers[key] = value.replaceAll("{{token}}", token);
     }
-    if (!rows.length) break;
-    if (provider === "workers" && page < data.result_info?.total_pages) url.searchParams.set("page",String(page+1));
-    else if (provider === "gemini" && data.nextPageToken) url.searchParams.set("pageToken",data.nextPageToken);
-    else if (data.has_more && data.last_id) url.searchParams.set(provider === "anthropic" ? "after_id" : "after",data.last_id);
-    else break;
   }
-  return {ok:true,provider,models:[...seen.values()]};
+  if (!Object.keys(headers).length && token) headers.Authorization = "Bearer " + token;
+  return headers;
+}
+
+async function catalog(env, provider, includeImages, configOverride = null, tokenOverride = undefined, save = true) {
+  const config = configOverride || await getAIProvider(env, provider);
+  if (!config || !config.enabled) return { ok: false, provider, error: "Fournisseur indisponible", models: [] };
+  if (provider === "workers" && (!env.AI || !env.CLOUDFLARE_ACCOUNT_ID)) {
+    return { ok: false, provider, error: "Workers AI non configuré", models: [] };
+  }
+  const token = tokenOverride === undefined ? await getProviderToken(env, provider) : tokenOverride;
+  if (!token && !config.public_models && provider !== "workers") {
+    return { ok: false, provider, error: config.name + " : clé API non configurée", models: [] };
+  }
+  const urlValue = provider === "workers"
+    ? "https://api.cloudflare.com/client/v4/accounts/" + env.CLOUDFLARE_ACCOUNT_ID + "/ai/models/search?per_page=100"
+    : config.models_url;
+  if (!urlValue) {
+    if (config.models.length) return { ok: true, provider, models: config.models, stale: true, error: "Catalogue local en cache; URL des modèles non configurée." };
+    return { ok: false, provider, error: "URL de catalogue absente", models: [] };
+  }
+  const url = new URL(urlValue);
+  const headers = provider === "workers" ? { Authorization: "Bearer " + (env.AI_CF_API_TOKEN || "") } : catalogHeaders(config, token);
+  const seen = new Map();
+  try {
+    for (let page = 1; page <= 20; page++) {
+      const response = await fetch(url.toString(), { headers, signal: AbortSignal.timeout(9000), redirect: "error" });
+      if (!response.ok) throw new Error(String(response.status));
+      const data: any = await response.json();
+      const rows = provider === "workers" ? data.result?.items ?? data.result : valueAt(data, config.request_format?.models_path || "data");
+      if (!Array.isArray(rows) || data.success === false) throw new Error("format");
+      for (const raw of rows) {
+        const row = !config.is_builtin ? {
+          id: valueAt(raw, config.request_format?.model_id_path || "id"),
+          name: valueAt(raw, config.request_format?.model_name_path || "name"),
+          description: raw?.description,
+          context_length: raw?.context_length,
+        } : raw;
+        const item = row && modelInfo(provider, row, includeImages);
+        if (item) seen.set(item.id, item);
+      }
+      if (!rows.length) break;
+      if (provider === "workers" && page < data.result_info?.total_pages) url.searchParams.set("page", String(page + 1));
+      else if (provider === "gemini" && data.nextPageToken) url.searchParams.set("pageToken", data.nextPageToken);
+      else if (data.has_more && data.last_id) url.searchParams.set(provider === "anthropic" ? "after_id" : "after", data.last_id);
+      else break;
+      if (seen.size >= 3000) break;
+    }
+  } catch (error) {
+    if (config.models.length) return { ok: true, provider, models: config.models, stale: true, error: "Catalogue précédent utilisé." };
+    throw error;
+  }
+  const models = [...seen.values()].slice(0, 3000);
+  if (save) {
+    try {
+      await env.SETTINGS_DB?.prepare("UPDATE ai_providers SET models_json = ?, updated_at = CURRENT_TIMESTAMP WHERE provider_id = ?")
+        .bind(JSON.stringify(models), provider).run();
+    } catch { /* Catalogue reads stay available if this D1 lacks the new table during rollout. */ }
+  }
+  return { ok: true, provider, models };
+}
+
+export async function discoverProviderModels(env, config, token = "") {
+  return catalog(env, config.provider_id, true, config, token, false);
 }
 
 export async function listModels(env, name, includeImages = false) {
-  const provider = String(name || "").toLowerCase().replace(/^workers[-_]ai$/,"workers");
-  if (!Object.hasOwn(providers,provider)) return {ok:false,provider,error:"Fournisseur inconnu",models:[]};
+  const provider = String(name || "").toLowerCase().replace(/^workers[-_]ai$/, "workers");
+  if (!/^[a-z0-9][a-z0-9_-]{0,59}$/.test(provider)) return { ok: false, provider, error: "Fournisseur inconnu", models: [] };
   try {
-    return await catalog(env,provider,includeImages);
+    const result = await catalog(env, provider, includeImages);
+    const config = await getAIProvider(env, provider);
+    return { ...result, providerInfo: config ? {
+      id: config.provider_id, name: config.name, reasoning: config.supports_reasoning,
+      web_search: config.supports_web_search, cloudflare_managed: config.cloudflare_managed,
+      token_configured: await getProviderToken(env, provider).then(Boolean),
+    } : undefined };
   } catch (error) {
-    const status = /^\d{3}$/.test(error.message) ? " (HTTP "+error.message+")" : "";
-    return {ok:false,provider,error:"Catalogue "+providers[provider].label+" indisponible"+status,models:[]};
+    const config = await getAIProvider(env, provider);
+    const status = /^\d{3}$/.test(error.message) ? " (HTTP " + error.message + ")" : "";
+    return { ok: false, provider, error: "Catalogue " + (config?.name || providers[provider]?.label || provider) + " indisponible" + status, models: [] };
   }
 }
 
 export async function chatCatalog(env, categories) {
-  const categorizedModels = Object.fromEntries(categories.map(k=>[k,[]]));
+  const categorizedModels = Object.fromEntries(categories.map((key) => [key, []]));
   const availableModels = [];
-  const catalogs = await Promise.all(Object.keys(providers).map(p=>listModels(env,p,true)));
+  const providersList = await listAIProviders(env);
+  const catalogs = await Promise.all(providersList.map((p) => listModels(env, p.provider_id, true)));
   const errors = {};
-  for (const catalog of catalogs) {
-    const provider = catalog.provider;
-    if (!catalog.ok) { errors[provider] = catalog.error; continue; }
-    for (const model of catalog.models) {
-      const id = chatId(provider,model.id);
-      const item = {id, model:id, nativeId:model.id, provider, brand:providers[provider].label,
-        name:model.label, type:model.type, limits:model.limits, limitSummary:model.limitSummary};
-      const groups = model.type === "text-to-image" ? ["pictures"] : ["basic","reasonning","search_web"];
+  for (const itemCatalog of catalogs) {
+    const provider = itemCatalog.provider;
+    if (!itemCatalog.ok) { errors[provider] = itemCatalog.error; continue; }
+    for (const model of itemCatalog.models) {
+      const id = chatId(provider, model.id);
+      const config = providersList.find((p) => p.provider_id === provider);
+      const item = { id, model: id, nativeId: model.id, provider, brand: config?.name || providers[provider]?.label || provider,
+        name: model.label, type: model.type, limits: model.limits, limitSummary: model.limitSummary,
+        reasoning: !!config?.supports_reasoning, web_search: !!config?.supports_web_search };
+      const groups = model.type === "text-to-image" ? ["pictures"] : ["basic", "reasonning", "search_web"];
       for (const group of groups) categorizedModels[group].push(item);
-      availableModels.push({...item,categories:groups});
+      availableModels.push({ ...item, categories: groups });
     }
   }
-  return {categories,availableModels,categorizedModels,errors};
+  return { categories, availableModels, categorizedModels, errors };
 }

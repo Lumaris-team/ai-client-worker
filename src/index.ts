@@ -22,6 +22,9 @@ import { callModel } from "./backend/ai/core.js";
 import { getGatewayMetadata } from "./backend/ai/gateway_metadata.js";
 import { enrichHomework, updateHomeworkTask } from "./backend/ai/enrich_homework.js";
 import { listModels } from "./backend/ai/models.js";
+import { AIProviderAdmin } from "./backend/ai/provider_admin.js";
+import { getAIProvider, getProviderToken } from "./backend/ai/provider_config.js";
+import { recordRates } from "./backend/ai/quotas.js";
 import { logInfo, logError, errMsg } from "./log.js";
 
 const JSON_HEADERS = { "Content-Type": "application/json", "Cache-Control":"no-store" };
@@ -85,13 +88,17 @@ async function handle(request, env, ctx) {
         return Response.json(await translateWithGemini(env, body), { headers: JSON_HEADERS });
       }
 
+      if (path === "providers" || path.startsWith("providers/")) {
+        return Response.json(await AIProviderAdmin(env, path.slice("providers".length), method, body), { headers: JSON_HEADERS });
+      }
+
       // Speech-to-text — workspace voice import on browsers without the Web
       // Speech API (Firefox, Safari, Opera…). Accepts {audio: base64, mime}
       // and forwards to Groq Whisper (whisper-large-v3, ~10× realtime).
       if (path === "transcribe" && method === "POST") {
-        if (!env.GROQ_API_TOKEN) {
-          return Response.json({ ok: false, error: "GROQ_API_TOKEN is not configured" }, { status: 500, headers: JSON_HEADERS });
-        }
+        const groqConfig = await getAIProvider(env, "groq");
+        const groqToken = await getProviderToken(env, "groq");
+        if (!groqConfig || !groqToken) return Response.json({ ok: false, error: "Groq n’est pas configuré." }, { status: 500, headers: JSON_HEADERS });
         const b64 = String(body?.audio || "");
         const mime = String(body?.mime || "audio/webm").slice(0, 60);
         // Dictation language — ISO-639-1 ("fr", "en"…). Invalid/missing → French.
@@ -113,12 +120,22 @@ async function handle(request, env, ctx) {
           fd.append("model", "whisper-large-v3");
           if (whisperLang !== "la") fd.append("language", whisperLang);
           fd.append("response_format", "json");
-          const res = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
+          const gatewayId = env.AI_GATEWAY_WORKSPACE || env.AI_GATEWAY_CHAT || env.GATEWAY_ID;
+          const useGateway = groqConfig.cloudflare_managed && env.CLOUDFLARE_ACCOUNT_ID && gatewayId && groqConfig.gateway_route;
+          const base = useGateway
+            ? `https://gateway.ai.cloudflare.com/v1/${env.CLOUDFLARE_ACCOUNT_ID}/${gatewayId}/${groqConfig.gateway_route}`
+            : groqConfig.provider_url.replace(/\/$/, "");
+          const headers: Record<string, string> = { Authorization: `Bearer ${groqToken}` };
+          if (useGateway && env.AI_GATEWAY_AUTH_TOKEN) headers["cf-aig-authorization"] = `Bearer ${env.AI_GATEWAY_AUTH_TOKEN}`;
+          const res = await fetch(base + "/audio/transcriptions", {
             method: "POST",
-            headers: { Authorization: `Bearer ${env.GROQ_API_TOKEN}` },
+            headers,
             body: fd,
+            redirect: "error",
+            signal: AbortSignal.timeout(60000),
           });
           const data: any = await res.json().catch(() => ({}));
+          await recordRates(env, "groq", "whisper-large-v3", res, data);
           if (!res.ok) {
             return Response.json({ ok: false, error: data?.error?.message || `Groq transcription failed (${res.status})` }, { status: 502, headers: JSON_HEADERS });
           }

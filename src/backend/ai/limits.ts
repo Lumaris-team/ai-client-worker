@@ -1,5 +1,6 @@
 // Using Cloudflare AI Gateway logs API for token usage analytics
 import { fetchGatewayLogs } from "./gateway_logs.js";
+import { listProviderUsage, todayDirectProviderUsage } from "./quotas.js";
 
 // Bucket a gateway log entry by provider. Le champ `provider` du log est
 // officiel — on s'y fie d'abord ; le nom du modèle ne sert que de repli
@@ -9,7 +10,7 @@ function providerOfLog(log) {
   const p = String(log?.provider || "").toLowerCase();
   if (p === "workers-ai" || p === "workers_ai" || p === "cf") return "workers_ai";
   if (p === "google-ai-studio" || p === "gemini" || p.includes("gemini")) return "gemini";
-  if (["groq", "openai", "anthropic", "openrouter"].includes(p)) return p;
+  if (["groq", "openai", "anthropic", "openrouter", "hackclub"].includes(p)) return p;
   return providerOfModel(log?.model);
 }
 
@@ -46,8 +47,9 @@ async function fetchTodayUsage(env) {
   if (!accountId || !apiToken) return null;
 
   const now = new Date();
-  const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const providers = { workers_ai: 0, gemini: 0, groq: 0, openrouter: 0, openai: 0, anthropic: 0 };
+  const startOfDay = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const providerDirectory = await listProviderUsage(env);
+  const providers = Object.fromEntries(["workers_ai", ...providerDirectory.map((item) => item.provider)].map((id) => [id, 0]));
   const modelMap = new Map();
   let total = 0;
   let sawError = false;
@@ -98,6 +100,7 @@ async function fetchTodayUsage(env) {
     total,
     providers: Object.fromEntries(Object.entries(providers).map(([key,used])=>[key,{used,unit:"tokens"}])),
     models,
+    resetsAt: new Date(startOfDay.getTime() + 86400000).toISOString(),
   };
 }
 
@@ -105,9 +108,11 @@ async function fetchTodayUsage(env) {
 export async function fetchCloudflareLimits(env) {
   const usage = await fetchTodayUsage(env);
   return {
-    daily:{used:usage?.total ?? null, unit:"tokens"},
+    daily:{used:usage?.total ?? null, unit:"tokens", resetsAt:usage?.resetsAt},
     providers:usage?.providers ?? {},
-    models:usage?.models ?? []
+    models:usage?.models ?? [],
+    providerConfiguration: await listProviderUsage(env),
+    directUsage: await todayDirectProviderUsage(env),
   };
 }
 

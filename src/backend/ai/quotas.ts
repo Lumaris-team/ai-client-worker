@@ -1,5 +1,7 @@
 // Catalog limits describe a single request. Rate limits are observations from
 // actual inference calls. Never probe a paid model to populate the picker.
+import { getAIProvider, getProviderToken, listAIProviders } from "./provider_config.js";
+
 export const providers = {
   workers: { label: "Workers AI", token: "AI_CF_API_TOKEN" },
   gemini: { label: "Gemini", token: "GEMINI_API_TOKEN" },
@@ -7,6 +9,7 @@ export const providers = {
   openrouter: { label: "OpenRouter", token: "OPENROUTER_API_TOKEN" },
   openai: { label: "OpenAI · GPT", token: "OPENAI_API_TOKEN" },
   anthropic: { label: "Anthropic · Claude", token: "ANTHROPIC_API_TOKEN" },
+  hackclub: { label: "Hack Club AI", token: "HACKCLUB_API_TOKEN" },
 };
 
 export function providerToken(env, provider: string) {
@@ -88,12 +91,26 @@ export function readRates(provider, headers: Headers, body: any, now = Date.now(
 // Cache API entries are private to the worker and keyed by the exact credential,
 // provider, account and native model ID. Never persist prompts, keys or raw headers.
 async function cacheKey(env, provider, model) {
-  const value = JSON.stringify([env.CLOUDFLARE_ACCOUNT_ID,provider,model,providerToken(env,provider)]);
+  const value = JSON.stringify([env.CLOUDFLARE_ACCOUNT_ID,provider,model,await getProviderToken(env,provider)]);
   const hash = new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(value)));
   return "https://lumaris-quota.internal/v1/"+Array.from(hash,b=>b.toString(16).padStart(2,"0")).join("");
 }
 
 export async function recordRates(env, provider, model, response, body) {
+  if (response?.ok) {
+    const usage = body?.usage || body?.usageMetadata || {};
+    const input = numeric(usage.prompt_tokens ?? usage.input_tokens ?? usage.promptTokenCount) || 0;
+    const output = numeric(usage.completion_tokens ?? usage.output_tokens ?? usage.candidatesTokenCount) || 0;
+    try {
+      await env.SETTINGS_DB?.prepare(`INSERT INTO ai_provider_usage_daily
+        (provider_id,usage_date,model,requests,input_tokens,output_tokens,updated_at)
+        VALUES (?,?,?,1,?,?,CURRENT_TIMESTAMP)
+        ON CONFLICT(provider_id,usage_date,model) DO UPDATE SET
+          requests=requests+1,input_tokens=input_tokens+excluded.input_tokens,
+          output_tokens=output_tokens+excluded.output_tokens,updated_at=CURRENT_TIMESTAMP`)
+        .bind(provider, new Date().toISOString().slice(0,10), String(model || "unknown").slice(0,200), input, output).run();
+    } catch { /* Usage stats are best effort and must never fail inference. */ }
+  }
   const data = readRates(provider,response.headers,body);
   if (!data.rates.length && !data.retryAt) return;
   try {
@@ -104,8 +121,9 @@ export async function recordRates(env, provider, model, response, body) {
 }
 
 export async function modelQuota(env, provider, model) {
-  const token = providerToken(env,provider);
-  if (!Object.hasOwn(providers,provider) || !model || model.length > 256) return {error:"Modèle ou fournisseur invalide."};
+  const config = await getAIProvider(env, provider);
+  const token = await getProviderToken(env,provider);
+  if (!config || !model || model.length > 256) return {error:"Modèle ou fournisseur invalide."};
   let saved: any;
   try {
     const cached = await caches.default.match(await cacheKey(env,provider,model));
@@ -123,13 +141,19 @@ export async function modelQuota(env, provider, model) {
   if (!rates.length) lines.unshift("Quota du modèle non communiqué");
   else lines.push("Dernière réponse du fournisseur · limites potentiellement partagées");
   let budget;
-  if (provider === "openrouter" && token) {
+  if (config.quota_url && token) {
     try {
-      const res = await fetch("https://openrouter.ai/api/v1/key",{
-        headers:{Authorization:"Bearer "+token},signal:AbortSignal.timeout(4500)
+      const url = new URL(config.quota_url);
+      const headers = config.transport === "anthropic_messages"
+        ? { "x-api-key": token, "anthropic-version": "2023-06-01" }
+        : { Authorization: "Bearer " + token };
+      const res = await fetch(url,{
+        headers,signal:AbortSignal.timeout(4500),redirect:"error"
       });
-      const data:any = res.ok ? (await res.json() as any).data : null;
-      const limit = numeric(data?.limit), remaining = numeric(data?.limit_remaining);
+      const body:any = res.ok ? await res.json() : null;
+      const data:any = provider === "openrouter" ? body?.data : body;
+      const limit = numeric(data?.limit ?? data?.limit_total);
+      const remaining = numeric(data?.limit_remaining);
       if (limit != null || remaining != null) {
         const reset = ["daily","weekly","monthly"].includes(data.limit_reset) ? data.limit_reset : undefined;
         budget = {scope:"key",unit:"USD",limit,remaining,...(reset ? {reset} : {})};
@@ -138,8 +162,36 @@ export async function modelQuota(env, provider, model) {
           ? fmt.format(remaining)+(limit != null ? " / "+fmt.format(limit) : "")+" USD restants"
           : "plafond "+fmt.format(limit)+" USD";
         lines.push("Clé partagée · "+amount+(period ? " · par "+period : ""));
+      } else if (provider === "hackclub" && numeric(data?.totalTokens) != null) {
+        lines.push("Usage cumulé de la clé · " + fmt.format(data.totalTokens) + " tokens");
       }
     } catch { /* Key budget is optional. */ }
   }
   return {provider,model,rates,observedAt:saved?.observedAt,retryAt,budget,quotaSummary:lines.join("\n")};
+}
+
+export async function listProviderUsage(env) {
+  return Promise.all((await listAIProviders(env)).map(async (provider) => ({
+    provider: provider.provider_id,
+    name: provider.name,
+    cloudflareGateway: provider.cloudflare_managed,
+    gatewayRoute: provider.gateway_route,
+    quotaUrl: provider.quota_url,
+    modelCount: provider.models.length,
+    tokenConfigured: !!(await getProviderToken(env, provider.provider_id)),
+  })));
+}
+
+export async function todayDirectProviderUsage(env) {
+  try {
+    const rows = await env.SETTINGS_DB.prepare(`SELECT provider_id, SUM(requests) AS requests,
+      SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens
+      FROM ai_provider_usage_daily WHERE usage_date = ? GROUP BY provider_id`)
+      .bind(new Date().toISOString().slice(0,10)).all();
+    return (rows?.results || []).map((row) => ({
+      provider: String(row.provider_id), requests: Number(row.requests) || 0,
+      inputTokens: Number(row.input_tokens) || 0, outputTokens: Number(row.output_tokens) || 0,
+      totalTokens: (Number(row.input_tokens) || 0) + (Number(row.output_tokens) || 0), resetAt: new Date(`${new Date().toISOString().slice(0,10)}T00:00:00.000Z`).getTime() + 86400000,
+    }));
+  } catch { return []; }
 }

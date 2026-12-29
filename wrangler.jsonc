@@ -37,6 +37,8 @@
     { "name": "OPENROUTER_API_TOKEN", "text": "" },
     { "name": "OPENAI_API_TOKEN", "text": "" },
     { "name": "ANTHROPIC_API_TOKEN", "text": "" },
+    { "name": "HACKCLUB_API_TOKEN", "text": "" },
+    { "name": "AI_PROVIDER_ENCRYPTION_KEY", "text": "" },
     { "name": "AI_GATEWAY_AUTH_TOKEN", "text": "" }
   ],
 
