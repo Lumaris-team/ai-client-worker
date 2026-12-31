@@ -139,12 +139,14 @@ async function handle(request, env, ctx) {
           const data: any = await res.json().catch(() => ({}));
           await recordRates(env, "groq", "whisper-large-v3", res, data, !useGateway);
           if (!res.ok) {
-            return Response.json({ ok: false, error: data?.error?.message || `Groq transcription failed (${res.status})` }, { status: 502, headers: JSON_HEADERS });
+            logError("ai.transcribe.rejected", { status: res.status, error: String(data?.error?.message || "").slice(0, 300) });
+            return Response.json({ ok: false, error: "transcription_unavailable" }, { status: 502, headers: JSON_HEADERS });
           }
           const responseText = String(data?.[speech?.response_path || "text"] || "").trim();
           return Response.json({ ok: true, text: responseText }, { headers: JSON_HEADERS });
         } catch (e: any) {
-          return Response.json({ ok: false, error: e?.message || "Transcription failed" }, { status: 500, headers: JSON_HEADERS });
+          logError("ai.transcribe.failed", { error: errMsg(e) });
+          return Response.json({ ok: false, error: "transcription_unavailable" }, { status: 500, headers: JSON_HEADERS });
         }
       }
 
@@ -197,7 +199,8 @@ async function handle(request, env, ctx) {
           });
           return Response.json({ ok: true, chunks: result?.chunks || [] }, { headers: JSON_HEADERS });
         } catch (e) {
-          return Response.json({ ok: false, error: e?.message || "AI Search failed" }, { headers: JSON_HEADERS });
+          logError("ai.search.failed", { instance, error: errMsg(e) });
+          return Response.json({ ok: false, error: "search_unavailable" }, { headers: JSON_HEADERS });
         }
       }
 
