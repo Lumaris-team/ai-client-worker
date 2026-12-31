@@ -176,7 +176,7 @@ async function fetchWebContext(query) {
   };
   try {
     const response = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`, {
-      headers: { "User-Agent": "Lumaris/1.0" }, signal: AbortSignal.timeout(6000), redirect: "error",
+      headers: { "User-Agent": "Lumaris/1.0" }, signal: AbortSignal.timeout(6000), redirect: "manual",
     });
     if (response.ok) {
       const html = await response.text();
@@ -500,7 +500,9 @@ async function callExternal(env, kind, model, args) {
       {role:"system",content:instructions},{role:"user",content:chatUserContent(message,image)}
     ]};
   }
-  const response = await fetch(url,{method:"POST",headers,body:JSON.stringify(payload),redirect:"error",signal:AbortSignal.timeout(60000)});
+  // Workers rejects redirect:"error". "manual" never follows either: a 3xx is
+  // reported as a provider failure below.
+  const response = await fetch(url,{method:"POST",headers,body:JSON.stringify(payload),redirect:"manual",signal:AbortSignal.timeout(60000)});
   const body:any = await response.json().catch(()=>null);
   await recordRates(env,kind,model,response,body,!gateway);
   if (!response.ok || body?.error) {
@@ -541,7 +543,7 @@ async function callCustomProvider(env, config, token, model, args) {
   }
   if (!Object.keys(headers).some((key) => key.toLowerCase() === "content-type")) headers["Content-Type"] = "application/json";
   const body = renderRequestTemplate(format.body || {}, variables);
-  const response = await fetch(url, { method:"POST", headers, body:JSON.stringify(body), redirect:"error", signal:AbortSignal.timeout(60000) });
+  const response = await fetch(url, { method:"POST", headers, body:JSON.stringify(body), redirect:"manual", signal:AbortSignal.timeout(60000) });
   const raw: any = await response.json().catch(() => null);
   await recordRates(env, config.provider_id, model, response, raw, true);
   if (!response.ok || raw?.error) {

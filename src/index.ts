@@ -133,7 +133,7 @@ async function handle(request, env, ctx) {
             method: "POST",
             headers,
             body: fd,
-            redirect: "error",
+            redirect: "manual",
             signal: AbortSignal.timeout(60000),
           });
           const data: any = await res.json().catch(() => ({}));

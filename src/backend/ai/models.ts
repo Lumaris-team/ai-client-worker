@@ -1,5 +1,6 @@
 import { catalogLimits, providers } from "./quotas.js";
 import { getAIProvider, getProviderToken, listAIProviders } from "./provider_config.js";
+import { logWarn, errMsg } from "../../log.js";
 
 export function normalizeCfModel(id: unknown): string {
   return String(id || "").trim().replace(/^(@cf\/)+/, "@cf/");
@@ -86,11 +87,14 @@ async function catalog(env, provider, includeImages, configOverride = null, toke
   if (!token && !config.public_models && provider !== "workers") {
     return { ok: false, provider, error: config.name + " : clé API non configurée", models: [] };
   }
+  // Last list saved in D1: shown when the provider cannot be reached. It is a
+  // success with a warning, never an error, or callers would discard it.
+  const saved = config.models.filter((m) => m?.id && (includeImages || m.type !== "text-to-image"));
   const urlValue = provider === "workers"
     ? "https://api.cloudflare.com/client/v4/accounts/" + env.CLOUDFLARE_ACCOUNT_ID + "/ai/models/search?per_page=100"
     : config.models_url;
   if (!urlValue) {
-    if (config.models.length) return { ok: true, provider, models: config.models, stale: true, error: "Catalogue local en cache; URL des modèles non configurée." };
+    if (saved.length) return { ok: true, provider, models: saved, stale: true, warning: "Liste enregistrée affichée : adresse du catalogue absente." };
     return { ok: false, provider, error: "URL de catalogue absente", models: [] };
   }
   const url = new URL(urlValue);
@@ -98,7 +102,10 @@ async function catalog(env, provider, includeImages, configOverride = null, toke
   const seen = new Map();
   try {
     for (let page = 1; page <= 20; page++) {
-      const response = await fetch(url.toString(), { headers, signal: AbortSignal.timeout(9000), redirect: "error" });
+      // "manual", not "error": the Workers runtime throws on "error" before
+      // sending anything. A redirect is still refused by the status check, so
+      // the API key never reaches another host.
+      const response = await fetch(url.toString(), { headers, signal: AbortSignal.timeout(9000), redirect: "manual" });
       if (!response.ok) throw new Error(String(response.status));
       const data: any = await response.json();
       const rows = provider === "workers" ? data.result?.items ?? data.result : valueAt(data, config.request_format?.models_path || "data");
@@ -121,11 +128,12 @@ async function catalog(env, provider, includeImages, configOverride = null, toke
       if (seen.size >= 3000) break;
     }
   } catch (error) {
-    if (config.models.length) return { ok: true, provider, models: config.models, stale: true, error: "Catalogue précédent utilisé." };
+    logWarn("ai.catalog.failed", { provider, error: errMsg(error) });
+    if (saved.length) return { ok: true, provider, models: saved, stale: true, warning: "Liste enregistrée affichée : le fournisseur n’a pas répondu." };
     throw error;
   }
   const models = [...seen.values()].slice(0, 3000);
-  if (save) {
+  if (save && models.length) {
     try {
       await env.SETTINGS_DB?.prepare("UPDATE ai_providers SET models_json = ?, updated_at = CURRENT_TIMESTAMP WHERE provider_id = ?")
         .bind(JSON.stringify(models), provider).run();
@@ -151,8 +159,12 @@ export async function listModels(env, name, includeImages = false) {
     } : undefined };
   } catch (error) {
     const config = await getAIProvider(env, provider);
-    const status = /^\d{3}$/.test(error.message) ? " (HTTP " + error.message + ")" : "";
-    return { ok: false, provider, error: "Catalogue " + (config?.name || providers[provider]?.label || provider) + " indisponible" + status, models: [] };
+    const label = config?.name || providers[provider]?.label || provider;
+    const code = /^\d{1,3}$/.test(error?.message) ? error.message : "";
+    const reason = ["401", "403"].includes(code) ? " : clé refusée par le fournisseur"
+      : code === "429" ? " : trop de demandes, réessayez dans un moment"
+      : error?.name === "TimeoutError" ? " : le fournisseur met trop de temps à répondre" : " indisponible";
+    return { ok: false, provider, error: "Catalogue " + label + reason + (code ? " (HTTP " + code + ")" : ""), models: [] };
   }
 }
 

@@ -156,7 +156,7 @@ export async function modelQuota(env, provider, model) {
         headers[name] = raw.replaceAll("{{token}}", token).replaceAll("{{model}}", model);
       }
       const res = await fetch(url.toString(),{
-        headers,signal:AbortSignal.timeout(4500),redirect:"error"
+        headers,signal:AbortSignal.timeout(4500),redirect:"manual"
       });
       const body:any = res.ok ? await res.json() : null;
       const format = config.request_format?.quota;
