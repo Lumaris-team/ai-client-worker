@@ -77,11 +77,63 @@ function catalogHeaders(config, token) {
   return headers;
 }
 
+// Workers AI list read through the AI binding: it needs neither an API token
+// nor the account id, so a missing or badly pasted token cannot break it.
+async function workersBindingModels(env, includeImages) {
+  const seen = new Map();
+  const names = new Set();
+  for (let page = 1; page <= 20; page++) {
+    let timer;
+    let rows: any;
+    try {
+      rows = await Promise.race([
+        env.AI.models({ per_page: 100, page }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(Object.assign(new Error("timeout"), { name: "TimeoutError" })), 9000);
+        }),
+      ]);
+      if (!Array.isArray(rows)) throw new Error("format");
+    } catch (error) {
+      if (page === 1) throw error;
+      logWarn("ai.catalog.binding_page_failed", { page, error: errMsg(error) });
+      break; // keep the pages already read
+    } finally {
+      clearTimeout(timer);
+    }
+    const before = names.size;
+    for (const row of rows) {
+      names.add(row?.name);
+      const item = row && modelInfo("workers", row, includeImages);
+      if (item) seen.set(item.id, item);
+    }
+    // The binding returns no page count and may use a smaller page size: stop
+    // only when a page is empty or repeats models already read.
+    if (names.size === before) break;
+  }
+  return [...seen.values()];
+}
+
 async function catalog(env, provider, includeImages, configOverride = null, tokenOverride = undefined, save = true) {
   const config = configOverride || await getAIProvider(env, provider);
   if (!config || !config.enabled) return { ok: false, provider, error: "Fournisseur indisponible", models: [] };
-  if (provider === "workers" && (!env.AI || !env.CLOUDFLARE_ACCOUNT_ID)) {
-    return { ok: false, provider, error: "Workers AI non configuré", models: [] };
+  // Drops what is often pasted along with a token: spaces and "Bearer ".
+  const cfToken = String(env.AI_CF_API_TOKEN || "").trim().replace(/^Bearer\s+/i, "");
+  if (provider === "workers") {
+    if (!env.AI) return { ok: false, provider, error: "Workers AI non configuré : liaison AI absente", models: [] };
+    if (typeof env.AI.models === "function") {
+      try {
+        const models = await workersBindingModels(env, includeImages);
+        if (models.length) return { ok: true, provider, models };
+        logWarn("ai.catalog.binding_empty", { provider });
+      } catch (error) {
+        logWarn("ai.catalog.binding_failed", { provider, error: errMsg(error) });
+        if (!cfToken || !env.CLOUDFLARE_ACCOUNT_ID) throw error;
+      }
+    }
+    // Without a token Cloudflare only answers HTTP 400: do not send that request.
+    if (!cfToken || !env.CLOUDFLARE_ACCOUNT_ID) {
+      return { ok: false, provider, error: "Catalogue Workers AI indisponible : jeton ou identifiant de compte Cloudflare absent", models: [] };
+    }
   }
   const token = tokenOverride === undefined ? await getProviderToken(env, provider) : tokenOverride;
   if (!token && !config.public_models && provider !== "workers") {
@@ -98,7 +150,7 @@ async function catalog(env, provider, includeImages, configOverride = null, toke
     return { ok: false, provider, error: "URL de catalogue absente", models: [] };
   }
   const url = new URL(urlValue);
-  const headers = provider === "workers" ? { Authorization: "Bearer " + (env.AI_CF_API_TOKEN || "") } : catalogHeaders(config, token);
+  const headers = provider === "workers" ? { Authorization: "Bearer " + cfToken } : catalogHeaders(config, token);
   const seen = new Map();
   try {
     for (let page = 1; page <= 20; page++) {
@@ -161,7 +213,8 @@ export async function listModels(env, name, includeImages = false) {
     const config = await getAIProvider(env, provider);
     const label = config?.name || providers[provider]?.label || provider;
     const code = /^\d{1,3}$/.test(error?.message) ? error.message : "";
-    const reason = ["401", "403"].includes(code) ? " : clé refusée par le fournisseur"
+    const reason = provider === "workers" && code === "400" ? " : jeton ou identifiant de compte Cloudflare mal formé"
+      : ["401", "403"].includes(code) ? " : clé refusée par le fournisseur"
       : code === "429" ? " : trop de demandes, réessayez dans un moment"
       : error?.name === "TimeoutError" ? " : le fournisseur met trop de temps à répondre" : " indisponible";
     return { ok: false, provider, error: "Catalogue " + label + reason + (code ? " (HTTP " + code + ")" : ""), models: [] };

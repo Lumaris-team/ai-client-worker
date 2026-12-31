@@ -67,6 +67,37 @@ test('the saved list stays usable when the provider is down, without images', as
   assert.deepEqual(result.models.map(m => m.id), ['gpt-saved']);
 });
 
+test('Workers AI is listed through the binding, without any API token', async t => {
+  const fetch = t.mock.method(globalThis, 'fetch', workersFetch(() => new Response('', {status:400})));
+  const rows = Array.from({length:101}, (_, i) => ({name:'@cf/org/model-' + i, task:{name:'Text Generation'}}));
+  const pages = [];
+  const AI = {async models({page, per_page}) { pages.push(page); return rows.slice((page - 1) * per_page, page * per_page); }};
+  const result = await listModels({AI}, 'workers');
+  assert.equal(result.ok, true);
+  assert.equal(result.models.length, 101);
+  assert.deepEqual(pages, [1, 2, 3]);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('Workers AI falls back to the API with a cleaned token', async t => {
+  t.mock.method(console, 'warn', () => {});
+  t.mock.method(globalThis, 'fetch', workersFetch((url, init) => {
+    assert.equal(init.headers.Authorization, 'Bearer cf-secret');
+    return Response.json({result:[{name:'@cf/org/test', task:{name:'Text Generation'}}]});
+  }));
+  const AI = {async models() { throw new Error('down'); }};
+  const result = await listModels({AI, AI_CF_API_TOKEN:' Bearer cf-secret\n', CLOUDFLARE_ACCOUNT_ID:'account'}, 'workers');
+  assert.deepEqual(result.models.map(m => m.id), ['@cf/org/test']);
+});
+
+test('without binding list nor token, no request is sent and the reason is given', async t => {
+  const fetch = t.mock.method(globalThis, 'fetch', workersFetch(() => new Response('', {status:400})));
+  const result = await listModels({AI:{}, CLOUDFLARE_ACCOUNT_ID:'account'}, 'workers');
+  assert.equal(result.ok, false);
+  assert.match(result.error, /jeton/);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
 test('an empty answer never erases the saved list', async t => {
   t.mock.method(globalThis, 'fetch', workersFetch(() => Response.json({data:[]})));
   const db = savedProvider([{id:'gpt-saved'}]);
