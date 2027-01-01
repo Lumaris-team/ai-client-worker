@@ -22,7 +22,12 @@ type GeminiResponseBody = {
   candidates?: Array<{
     content?: { parts?: Array<{ text?: string; thought?: boolean }> };
   }>;
-  error?: { message?: string; status?: string } | string;
+  error?: {
+    code?: number | string;
+    message?: string;
+    status?: string;
+    details?: Array<{ violations?: unknown[] }>;
+  } | string;
   promptFeedback?: { blockReason?: string };
 };
 
@@ -284,6 +289,31 @@ async function callGemini(env, { accountId, gatewayId, message, maxTokens, aigHe
   const body: GeminiResponseBody | null = await response.json().catch(() => null);
   await recordRates(env,"gemini",model,response,body,!gateway);
   if (!response.ok) {
+    if (gateway && response.status === 429) {
+      const error = body?.error && typeof body.error === "object" ? body.error : null;
+      const googleQuota = error?.status === "RESOURCE_EXHAUSTED" ||
+        error?.details?.some((detail) => Array.isArray(detail?.violations));
+      const errors = Array.isArray((body as any)?.errors) ? (body as any).errors : [];
+      const code = error?.code ?? errors[0]?.code;
+      let detail = String(
+        (typeof body?.error === "string" ? body.error : error?.message) ||
+        (body as any)?.message || errors[0]?.message || ""
+      ).replace(/\s+/g, " ").trim();
+      if (token) detail = detail.replaceAll(token, "[clé masquée]");
+      detail = detail.slice(0, 240);
+      logWarn("ai.gemini.gateway_429", {
+        route: config.gateway_route,
+        code: code == null ? "" : String(code).slice(0, 40),
+        retryAfter: response.headers.get("retry-after") || "",
+        googleQuota,
+      });
+      const source = code === 2018 || code === "2018"
+        ? "Limite Cloudflare AI Gateway atteinte (code 2018)"
+        : googleQuota
+          ? "Quota Gemini signalé par Cloudflare AI Gateway"
+          : "HTTP 429 renvoyé par Cloudflare AI Gateway pour Gemini";
+      return { ok: false, error: `${source}${detail ? ` — ${detail}` : ""}.` };
+    }
     return providerFailure("gemini", response.status);
   }
   const content = geminiAssistantContent(body);

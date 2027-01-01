@@ -48,3 +48,40 @@ test('direct Gemini requests retain the Google API v1beta endpoint without a gat
   assert.equal(result.ok, true);
   assert.equal(requestUrl, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent');
 });
+
+test('a Gateway 429 is identified separately from a Gemini quota response', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    errors: [{ code: 2018, message: 'Gateway limit reached: google-api-key' }],
+  }, { status: 429 }));
+
+  const result = await callModel({
+    GEMINI_API_TOKEN: 'google-api-key',
+    CLOUDFLARE_ACCOUNT_ID: 'account-1',
+    AI_GATEWAY_WORKSPACE: 'workspace',
+  }, 'gemini:gemini-2.5-flash', 'Bonjour', { plan, gatewayId: 'workspace' });
+
+  assert.equal(result.ok, false);
+  assert.match(result.error, /Limite Cloudflare AI Gateway atteinte \(code 2018\)/);
+  assert.ok(!result.error.includes('google-api-key'));
+});
+
+test('a Google quota response forwarded by the Gateway is still identified as Gemini', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    error: {
+      code: 429,
+      status: 'RESOURCE_EXHAUSTED',
+      message: 'Gemini quota exhausted',
+      details: [{ violations: [{ quotaId: 'GenerateRequestsPerMinutePerProject' }] }],
+    },
+  }, { status: 429 }));
+
+  const result = await callModel({
+    GEMINI_API_TOKEN: 'google-api-key',
+    CLOUDFLARE_ACCOUNT_ID: 'account-1',
+    AI_GATEWAY_WORKSPACE: 'workspace',
+  }, 'gemini:gemini-2.5-flash', 'Bonjour', { plan, gatewayId: 'workspace' });
+
+  assert.equal(result.ok, false);
+  assert.match(result.error, /Quota Gemini signalé par Cloudflare AI Gateway/);
+  assert.match(result.error, /Gemini quota exhausted/);
+});
