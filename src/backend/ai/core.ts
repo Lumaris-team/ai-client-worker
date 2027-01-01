@@ -310,9 +310,10 @@ async function callGemini(env, { accountId, gatewayId, message, maxTokens, aigHe
       const source = code === 2018 || code === "2018"
         ? "Limite Cloudflare AI Gateway atteinte (code 2018)"
         : googleQuota
-          ? "Quota Gemini signalé par Cloudflare AI Gateway"
+          ? "Quota Google Gemini (réponse relayée par Cloudflare AI Gateway)"
           : "HTTP 429 renvoyé par Cloudflare AI Gateway pour Gemini";
-      return { ok: false, error: `${source}${detail ? ` — ${detail}` : ""}.` };
+      const ending = detail ? (/[.!?]$/.test(detail) ? "" : ".") : ".";
+      return { ok: false, error: `${source}${detail ? ` — ${detail}` : ""}${ending}` };
     }
     return providerFailure("gemini", response.status);
   }

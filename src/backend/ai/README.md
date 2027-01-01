@@ -249,7 +249,7 @@ Custom providers remain disabled until model discovery succeeds and a test reque
 
 Workspace `/run` requests use their saved per-context provider priority plan. Repeated providers are valid when each entry selects a different model. Without a saved plan, the worker uses its default Gemini → Groq → Workers AI chain. Image-generation requests continue to use Workers AI. Conversation logging and Vectorize indexing remain enabled.
 
-Provider keys can be supplied in the settings UI or via the existing managed secret controls (`GEMINI_API_TOKEN`, `GROQ_API_TOKEN`, `OPENROUTER_API_TOKEN`, `OPENAI_API_TOKEN`, `ANTHROPIC_API_TOKEN`, and `HACKCLUB_API_TOKEN`). Existing secret bindings are kept as a migration fallback; new custom provider keys are encrypted in D1. `AI_GATEWAY_AUTH_TOKEN` is created in AI Gateway Settings with the `Run` permission and sent as `cf-aig-authorization` to authenticated gateways.
+Provider keys can be supplied in the settings UI or via the existing managed secret controls (`GEMINI_API_TOKEN`, `GROQ_API_TOKEN`, `OPENROUTER_API_TOKEN`, `OPENAI_API_TOKEN`, `ANTHROPIC_API_TOKEN`, and `HACKCLUB_API_TOKEN`). A key saved in the provider settings takes precedence over its managed secret binding; the binding is used only when no provider key is saved. Existing secret bindings are kept as a migration fallback; new custom provider keys are encrypted in D1. `AI_GATEWAY_AUTH_TOKEN` is created in AI Gateway Settings with the `Run` permission and sent as `cf-aig-authorization` to authenticated gateways.
 
 Gemini requests routed through Cloudflare AI Gateway use the documented Google AI Studio `/v1/models/{model}:generateContent` endpoint. Direct Google API requests use `/v1beta/models/{model}:generateContent`.
 

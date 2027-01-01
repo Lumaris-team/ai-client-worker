@@ -65,12 +65,12 @@ test('a Gateway 429 is identified separately from a Gemini quota response', asyn
   assert.ok(!result.error.includes('google-api-key'));
 });
 
-test('a Google quota response forwarded by the Gateway is still identified as Gemini', async (t) => {
+test('a Google quota response forwarded by the Gateway is attributed to Google', async (t) => {
   t.mock.method(globalThis, 'fetch', async () => Response.json({
     error: {
       code: 429,
       status: 'RESOURCE_EXHAUSTED',
-      message: 'Gemini quota exhausted',
+      message: 'You exceeded your current quota, please check your plan and billing details.',
       details: [{ violations: [{ quotaId: 'GenerateRequestsPerMinutePerProject' }] }],
     },
   }, { status: 429 }));
@@ -82,6 +82,7 @@ test('a Google quota response forwarded by the Gateway is still identified as Ge
   }, 'gemini:gemini-2.5-flash', 'Bonjour', { plan, gatewayId: 'workspace' });
 
   assert.equal(result.ok, false);
-  assert.match(result.error, /Quota Gemini signalé par Cloudflare AI Gateway/);
-  assert.match(result.error, /Gemini quota exhausted/);
+  assert.match(result.error, /^Quota Google Gemini \(réponse relayée par Cloudflare AI Gateway\)/);
+  assert.match(result.error, /You exceeded your current quota/);
+  assert.match(result.error, /billing details\.$/);
 });
