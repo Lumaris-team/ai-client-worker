@@ -138,11 +138,12 @@ export async function AIfunction(env, subpath, method, headers, body, request, c
     const limit = parseInt(new URL(request.url || "").searchParams.get("limit") || "100");
     const offset = parseInt(new URL(request.url || "").searchParams.get("offset") || "0");
     const userId = new URL(request.url || "").searchParams.get("user_id") || null;
-    const { conversations, error, hasMore } = await getConversations(env, limit, offset, userId);
+    const { conversations, error, hasMore, historyError } = await getConversations(env, limit, offset, userId);
     return {
       conversations,
       hasMore,
-      error
+      error,
+      historyError
     };
   }
 

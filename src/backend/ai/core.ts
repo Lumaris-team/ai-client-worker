@@ -1,5 +1,6 @@
 // Using Cloudflare Gateway AI for storage via logs API
 import { deleteMessageLogs, getConversationTail } from "./gateway_logs.js";
+import { packGatewayMetadata, storedContent } from "./gateway_metadata.js";
 import { indexConversationExchange } from "./vectorize.js";
 import { providers as providerRegistry, recordRates } from "./quotas.js";
 import { getAIProvider, getProviderToken, listAIProviders } from "./provider_config.js";
@@ -335,13 +336,48 @@ async function callGroq(env, { accountId, gatewayId, actualModel, message, maxTo
 }
 
 function gatewayMetadataWithId(metadata, gatewayId) {
-  if (!gatewayId) return metadata;
+  if (!metadata?.gateway && !gatewayId) return metadata;
+  const gateway = metadata?.gateway || {};
   return {
     gateway: {
-      ...(metadata?.gateway || {}),
-      id: gatewayId,
+      ...gateway,
+      ...(gatewayId ? { id: gatewayId } : {}),
+      ...(gateway.metadata ? { metadata: packGatewayMetadata(gateway.metadata) } : {}),
     },
   };
+}
+
+// Stores one finished exchange in the Gateway without asking a model for an
+// answer. Luma uses it: its internal tool steps are never logged, only what
+// the person said and what Luma replied.
+export async function recordExchange(env, { conversationId, conversationName, userId, userText, assistantText, isNew = false }) {
+  const gatewayId = env.AI_GATEWAY_CHAT || env.GATEWAY_ID || env.AI_GATEWAY_WORKSPACE;
+  if (!env.AI || !gatewayId) return { ok: false, error: "gateway_not_configured" };
+  const startedAt = Date.now();
+  const messages = [
+    { role: "user", content: userText, at: startedAt },
+    { role: "assistant", content: assistantText, at: startedAt + 1000 },
+  ].filter((message) => typeof message.content === "string" && message.content.trim());
+  for (const message of messages) {
+    await env.AI.run("@cf/meta/llama-3.2-3b-instruct", {
+      messages: [{ role: "user", content: "ACK" }],
+      max_tokens: 1,
+    }, {
+      gateway: {
+        id: gatewayId,
+        metadata: packGatewayMetadata({
+          conversationId,
+          conversationName,
+          userId,
+          timestamp: new Date(message.at).toISOString(),
+          messageRole: message.role,
+          messageContent: message.content,
+          ...(isNew && message.role === "user" ? { conversationStart: true } : {}),
+        }),
+      },
+    });
+  }
+  return { ok: true, recorded: messages.length };
 }
 
 async function logAssistantResponse(env, {
@@ -613,7 +649,7 @@ async function conversationHistoryBlock(env, conversationId, currentMessage) {
   // Le message courant peut déjà être journalisé (retry) : on retire la
   // toute dernière entrée user identique.
   const last = items[items.length - 1];
-  if (last?.role === "user" && last.content === currentMessage) items.pop();
+  if (last?.role === "user" && last.content === storedContent(currentMessage)) items.pop();
   if (!items.length) return "";
   const lines = [];
   let budget = HISTORY_MAX_CHARS;
@@ -701,7 +737,7 @@ async function runProviderPlan(env, plan, shared) {
     errors.push(`${entry.provider}: ${attempt?.error || "failed"}`);
     logWarn("ai.provider.failed", { provider: entry.provider, error: attempt?.error || "failed" });
     if (conversationId && gatewayMetadataFn && accountId && gatewayId && env.AI_CF_API_TOKEN) {
-      try { await deleteMessageLogs(env, conversationId, message, "user"); } catch { /* best-effort */ }
+      try { await deleteMessageLogs(env, conversationId, storedMessage, "user"); } catch { /* best-effort */ }
     }
     if (entry?.halt_on_error) {
       return { ok: false, error: attempt?.error || "Échec de la requête IA.", provider: entry.provider };

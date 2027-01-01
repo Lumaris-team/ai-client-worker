@@ -1,5 +1,66 @@
 import { logWarn, errMsg } from "../../log.js";
 
+// ---------- Stockage dans les métadonnées de l'AI Gateway ----------
+// La Gateway ne garde qu'un petit nombre d'entrées par requête et limite la
+// taille de chacune. Tout ce qui décrit le message tient donc dans une seule
+// entrée JSON (« message ») : cinq entrées au total, jamais plus.
+const MAX_STORED_BYTES = 11_000;
+const encoder = new TextEncoder();
+const storedBytes = (text: string) => encoder.encode(JSON.stringify(text)).length;
+
+// Texte tel qu'il est réellement conservé. Sert aussi à retrouver un message
+// existant : comparer le texte complet échouerait sur les longs messages.
+export function storedContent(value: unknown) {
+  const text = typeof value === "string" ? value : value == null ? "" : JSON.stringify(value);
+  if (storedBytes(text) <= MAX_STORED_BYTES) return text;
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (storedBytes(`${text.slice(0, middle)}…`) <= MAX_STORED_BYTES) low = middle;
+    else high = middle - 1;
+  }
+  return `${text.slice(0, low).replace(/[\uD800-\uDBFF]$/, "")}…`;
+}
+
+export function packGatewayMetadata(metadata: any) {
+  if (!metadata || typeof metadata !== "object" || typeof metadata.message === "string") return metadata;
+  const packed: Record<string, string> = {};
+  for (const key of ["conversationId", "conversationName", "userId", "timestamp"]) {
+    if (metadata[key] != null) packed[key] = String(metadata[key]);
+  }
+  packed.message = JSON.stringify({
+    role: metadata.messageRole || "user",
+    ...(metadata.model ? { model: metadata.model } : {}),
+    ...(metadata.conversationStart === true ? { start: true } : {}),
+    content: storedContent(metadata.messageContent),
+  });
+  return packed;
+}
+
+// Accepte aussi les anciens journaux, où chaque champ avait sa propre entrée.
+export function unpackGatewayMetadata(raw: any): any {
+  let metadata: any = raw;
+  if (typeof raw === "string") {
+    try { metadata = JSON.parse(raw); } catch { return {}; }
+  }
+  if (!metadata || typeof metadata !== "object") return {};
+  if (typeof metadata.message !== "string") return metadata;
+  try {
+    const { message, ...rest } = metadata;
+    const parsed = JSON.parse(message);
+    return {
+      ...rest,
+      messageRole: parsed.role,
+      messageContent: parsed.content,
+      ...(parsed.model ? { model: parsed.model } : {}),
+      ...(parsed.start === true ? { conversationStart: true } : {}),
+    };
+  } catch {
+    return metadata;
+  }
+}
+
 // Modèles Workers AI essayés dans l'ordre pour titrer une conversation.
 // Liste ordonnée par l'utilisateur dans settings → IA (« Titres de
 // conversations », workspace_prefs « ai.title » = { models: [...] }).

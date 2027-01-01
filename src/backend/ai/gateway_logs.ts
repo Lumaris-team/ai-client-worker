@@ -1,5 +1,6 @@
 // Functions to fetch and parse Cloudflare Gateway AI logs
 import { deleteConversationVectorsFrom } from "./vectorize.js";
+import { storedContent, unpackGatewayMetadata } from "./gateway_metadata.js";
 import { logWarn, errMsg } from "../../log.js";
 
 // Deleted / censored conversation IDs historically lived in the "storage" D1
@@ -47,12 +48,7 @@ export async function getDeletedConversations(env) {
 // entries (deleteConversationLogs / deleteMessageLogs below) — no tombstones.
 
 function parseLogMetadata(log) {
-  const raw = log?.gateway?.metadata || log?.metadata || "{}";
-  try {
-    return typeof raw === "string" ? JSON.parse(raw) : (raw || {});
-  } catch {
-    return {};
-  }
+  return unpackGatewayMetadata(log?.gateway?.metadata || log?.metadata || "{}");
 }
 
 function logEntryId(log) {
@@ -66,6 +62,7 @@ function logEntryId(log) {
 async function findConversationLogIds(env, { conversationId, role, content }: any = {}) {
   const matches = [];
   const perPage = 50;
+  const wanted = content == null ? null : storedContent(content);
   if (!gatewayIds(env).length) throw new Error("history_unavailable");
   for (const gatewayId of gatewayIds(env)) {
     let page = 1;
@@ -77,7 +74,7 @@ async function findConversationLogIds(env, { conversationId, role, content }: an
         const metadata = parseLogMetadata(log);
         if (metadata.conversationId !== conversationId) continue;
         if (role && metadata.messageRole !== role) continue;
-        if (content != null && metadata.messageContent !== content) continue;
+        if (wanted != null && metadata.messageContent !== wanted && metadata.messageContent !== content) continue;
         const id = logEntryId(log);
         if (!id) throw new Error("history_incomplete");
         matches.push({
@@ -228,20 +225,8 @@ export async function parseConversationsFromLogs(logs, env = null, userId = null
         continue;
       }
       
-      // IMPORTANT: Cloudflare API returns metadata as a STRING, not an object
-      // We need to parse it as JSON
-      let metadata: any = {};
-      try {
-        const metadataString = log?.gateway?.metadata || log?.metadata || "{}";
-        if (typeof metadataString === 'string') {
-          metadata = JSON.parse(metadataString);
-        } else {
-          metadata = metadataString;
-        }
-      } catch (parseError) {
-        // If parsing fails, use empty object
-        metadata = {};
-      }
+      // The Cloudflare API may return metadata as a string or as an object.
+      const metadata: any = parseLogMetadata(log);
       
       const conversationId = metadata.conversationId;
       const conversationName = metadata.conversationName;
@@ -326,9 +311,13 @@ export async function getConversations(env, limit = 100, offset = 0, userId = nu
 
   const allLogs = [];
   let anyHasMore = false;
+  let historyError = gatewayIds(env).length ? null : "missing_credentials";
+  let anyRead = false;
   for (const gatewayId of gatewayIds(env)) {
     for (let page = 1; page <= neededPages; page++) {
-      const { logs, hasMore } = await fetchGatewayLogs(env, { limit: perPage, page, gatewayId });
+      const { logs, hasMore, error } = await fetchGatewayLogs(env, { limit: perPage, page, gatewayId });
+      if (error) historyError = error;
+      else anyRead = true;
       allLogs.push(...logs);
       if (hasMore) anyHasMore = true;
       if (logs.length < perPage) break;
@@ -341,6 +330,9 @@ export async function getConversations(env, limit = 100, offset = 0, userId = nu
   return {
     conversations: sliced,
     error: null,
+    // Set only when no gateway could be read: an empty list would otherwise
+    // look like « no conversation yet ».
+    historyError: anyRead ? null : historyError,
     hasMore: anyHasMore || conversations.length > offset + limit,
   };
 }
@@ -377,18 +369,8 @@ export async function getConversationMessages(env, conversationId, limit = 100, 
   
   // Filter and parse all logs
   const messages = allLogs.map(log => {
-    let metadata: any = {};
-    try {
-      const metadataString = log?.metadata || log?.gateway?.metadata || "{}";
-      if (typeof metadataString === 'string') {
-        metadata = JSON.parse(metadataString);
-      } else {
-        metadata = metadataString;
-      }
-    } catch (e) {
-      metadata = {};
-    }
-    
+    const metadata: any = parseLogMetadata(log);
+
     // Only include logs matching the conversationId with valid role/content
     if (metadata.conversationId !== conversationId) {
       return null;
@@ -443,11 +425,7 @@ export async function getConversationTail(env, conversationId, maxMessages = 24)
       const { logs, error, hasMore } = await fetchGatewayLogs(env, { limit: perPage, page, gatewayId });
       if (error) break;
       for (const log of logs || []) {
-        let metadata: any = {};
-        try {
-          const raw = log?.metadata || log?.gateway?.metadata || "{}";
-          metadata = typeof raw === "string" ? JSON.parse(raw) : (raw || {});
-        } catch { metadata = {}; }
+        const metadata: any = parseLogMetadata(log);
         if (metadata.conversationId !== conversationId) continue;
         if (!metadata.messageRole || !metadata.messageContent) continue;
         collected.push({
@@ -486,9 +464,10 @@ export async function truncateConversation(env, conversationId, { role = null, c
 
   let cutoff = null;
   if (role && content != null) {
+    const wanted = storedContent(content);
     for (let i = entries.length - 1; i >= 0; i--) {
       const e = entries[i];
-      if (e.role === role && e.content === content && entryTime(e) > 0) { cutoff = entryTime(e); break; }
+      if (e.role === role && (e.content === wanted || e.content === content) && entryTime(e) > 0) { cutoff = entryTime(e); break; }
     }
   }
   if (cutoff == null && timestamp) {

@@ -3,6 +3,8 @@
 // Routes (called through the AI_CLIENT service binding from
 // main-client-worker; paths are relative, no /api prefix):
 //   GET/POST /<category|chat|conversations|limits|...>  → AIfunction
+//   POST /speech {text}                                  → Luma's voice (WAV)
+//   POST /conversation-record {conversationId, …}        → stores one exchange
 //   POST /run {model, prompt, maxTokens, gateway,        → internal model call
 //        conversationId?, conversationName?}
 //     gateway: "chat" | "workspace" | explicit gateway id
@@ -18,7 +20,8 @@
 
 import { AIfunction } from "./backend/ai/index.js";
 import { translateWithGemini } from "./backend/ai/translate.js";
-import { callModel } from "./backend/ai/core.js";
+import { callModel, recordExchange } from "./backend/ai/core.js";
+import { synthesizeLumaSpeech } from "./backend/ai/speech.js";
 import { getGatewayMetadata } from "./backend/ai/gateway_metadata.js";
 import { enrichHomework, updateHomeworkTask } from "./backend/ai/enrich_homework.js";
 import { listModels } from "./backend/ai/models.js";
@@ -83,6 +86,30 @@ async function handle(request, env, ctx) {
           titleGenerationModel: body?.titleGenerationModel || null,
         }, wantsConversation ? getGatewayMetadata : null);
         return Response.json(result, { headers: JSON_HEADERS });
+      }
+
+      // Luma's voice. Spoken text and audio are neither stored nor logged.
+      if (path === "speech" && method === "POST") {
+        const result: any = await synthesizeLumaSpeech(env, body);
+        const status = result.ok ? 200 : result.error === "invalid_speech" ? 400 : 503;
+        return Response.json(result, { status, headers: JSON_HEADERS });
+      }
+
+      // One finished Luma exchange, kept in the "chat" gateway.
+      if (path === "conversation-record" && method === "POST") {
+        const conversationId = String(body?.conversationId || "");
+        const userId = String(body?.userId || "").slice(0, 180);
+        if (!/^[\w-]{8,160}$/.test(conversationId) || !userId) {
+          return Response.json({ ok: false, error: "invalid_conversation" }, { status: 400, headers: JSON_HEADERS });
+        }
+        const result = await recordExchange(env, {
+          conversationId, userId,
+          conversationName: String(body?.conversationName || "Luma").slice(0, 100),
+          userText: String(body?.userText || ""),
+          assistantText: String(body?.assistantText || ""),
+          isNew: body?.isNew === true,
+        });
+        return Response.json(result, { status: result.ok ? 200 : 503, headers: JSON_HEADERS });
       }
 
       if (path === "translate" && method === "POST") {
