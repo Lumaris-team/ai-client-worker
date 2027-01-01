@@ -97,3 +97,70 @@ test('a failed exact-response test leaves a new provider inactive and returns a 
   assert.equal(db.providers.size, 0);
   assert.equal(db.secrets.size, 0);
 });
+
+test('provider assistance completes every setting including the model catalog URL and full request format', async (t) => {
+  const requestFormat = {
+    protocol: 'openai_chat',
+    path: '/chat/completions',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer {{token}}' },
+    body: { model: '{{model}}', messages: [{ role: 'user', content: '{{prompt}}' }], max_tokens: '{{max_tokens}}' },
+    response_path: 'choices.0.message.content',
+    models_path: 'data',
+    model_id_path: 'id',
+    model_name_path: 'name',
+  };
+  const suggestion = {
+    name: 'Example AI',
+    provider_url: 'https://api.example.com/v1',
+    models_url: 'https://api.example.com/v1/models',
+    quota_url: 'https://api.example.com/v1/usage',
+    supports_reasoning: true,
+    supports_web_search: false,
+    public_models: false,
+    enabled: true,
+    request_format: requestFormat,
+    explanation: 'Configuration complète.',
+  };
+  let prompt = '';
+  const env = {
+    AI: {
+      async run(_model, input) {
+        prompt = input.messages[1].content;
+        return { choices: [{ message: { content: JSON.stringify(suggestion) } }] };
+      },
+    },
+  };
+  t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 404 }));
+
+  const result = await AIProviderAdmin(env, '/assist', 'POST', {
+    mode: 'complete',
+    draft: { name: 'Example AI', enabled: true },
+    reviewer: { provider: 'workers', model: '@cf/meta/llama-3.1-8b-instruct' },
+  });
+
+  assert.equal(result.suggestion.models_url, suggestion.models_url);
+  assert.equal(result.suggestion.provider_url, suggestion.provider_url);
+  assert.deepEqual(result.suggestion.request_format, requestFormat);
+  assert.match(prompt, /URL exacte du catalogue des modèles/);
+  assert.match(prompt, /format complet des requêtes/);
+});
+
+test('provider assistance rejects a partial suggestion instead of applying an incomplete setup', async (t) => {
+  const partial = { name: 'Example AI', provider_url: 'https://api.example.com/v1', request_format: {} };
+  const env = {
+    AI: {
+      async run() {
+        return { choices: [{ message: { content: JSON.stringify(partial) } }] };
+      },
+    },
+  };
+  t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 404 }));
+
+  const result = await AIProviderAdmin(env, '/assist', 'POST', {
+    mode: 'complete',
+    draft: { name: 'Example AI' },
+    reviewer: { provider: 'workers', model: '@cf/meta/llama-3.1-8b-instruct' },
+  });
+
+  assert.match(result.error, /configuration proposée est incomplète/i);
+});

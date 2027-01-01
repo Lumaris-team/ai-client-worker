@@ -48,14 +48,17 @@ async function assist(env: any, body: any) {
     name: String(draft.name || "").slice(0, 80), provider_url: String(draft.provider_url || "").slice(0, 500),
     models_url: String(draft.models_url || "").slice(0, 500), quota_url: String(draft.quota_url || "").slice(0, 500),
     supports_reasoning: draft.supports_reasoning === true, supports_web_search: draft.supports_web_search === true,
-    request_format: draft.request_format || null, public_models: draft.public_models === true,
+    request_format: draft.request_format || null, public_models: draft.public_models === true, enabled: draft.enabled !== false,
   };
   const issue = String(body?.diagnostic || "").slice(0, 1600);
   const prompt = [
     "Tu configures un fournisseur d’API de modèles pour Lumaris. Tu dois proposer une configuration utilisable, minimale et fondée sur une API officielle.",
-    mode === "repair" ? "Le test exact Say exactly ok a échoué. Diagnostique le problème et propose une configuration corrigée." : "Complète les champs manquants de cette configuration. Si l’URL du catalogue est inconnue, recherche l’API officielle de liste des modèles.",
-    "Réponds uniquement en JSON avec les clés name, provider_url, models_url, quota_url, supports_reasoning, supports_web_search, public_models, request_format, explanation. request_format doit contenir protocol (openai_chat, openai_responses, anthropic_messages ou gemini_generate), path, headers, body, response_path, models_path, model_id_path, model_name_path. Le corps peut utiliser {{model}}, {{token}}, {{system}}, {{prompt}}, {{max_tokens}}.",
-    "Ne propose jamais de secret, ne prétends pas avoir testé l’API et garde les URL en HTTPS. Les champs inconnus peuvent rester vides. Les formats les plus courants sont compatibles OpenAI Chat.",
+    mode === "repair"
+      ? "Le test exact Say exactly ok a échoué. Diagnostique le problème et propose une configuration complète corrigée."
+      : "Complète tous les paramètres du fournisseur, pas seulement le corps de la requête. Recherche la documentation officielle et renseigne notamment l’URL de base, l’URL exacte du catalogue des modèles, l’URL de quotas si elle existe, toutes les capacités et le format complet des requêtes.",
+    "Réponds uniquement en JSON avec les clés name, provider_url, models_url, quota_url, supports_reasoning, supports_web_search, public_models, enabled, request_format, explanation. Distingue provider_url (base API) de models_url (endpoint complet de liste des modèles). request_format doit être un objet complet avec protocol (openai_chat, openai_responses, anthropic_messages ou gemini_generate), path, headers, body, response_path, models_path, model_id_path et model_name_path. Le corps peut utiliser {{model}}, {{token}}, {{system}}, {{prompt}}, {{max_tokens}}.",
+    "Renseigne chaque clé, même si sa valeur est vide pour quota_url ou false pour une capacité absente. Pour enabled, recopie la valeur actuelle. Si tu ne peux pas établir l’URL des modèles ou les détails du format, n’invente rien : la configuration sera refusée plutôt que partiellement appliquée.",
+    "Ne propose jamais de secret, ne prétends pas avoir testé l’API et garde les URL en HTTPS. Les formats les plus courants sont compatibles OpenAI Chat.",
     "Configuration actuelle (sans secret):", JSON.stringify(config),
     issue ? "Résultat/erreur du test (sans secret):\n" + issue : "",
   ].filter(Boolean).join("\n\n");
@@ -63,7 +66,28 @@ async function assist(env: any, body: any) {
   const searchQuery = `${config.name || "AI provider"} official API documentation model list endpoint quota ${config.provider_url}`.slice(0, 280);
   const raw = await reviewerCall(env, body?.reviewer, prompt, search, searchQuery);
   const suggested = parseAssistantJSON(raw);
+  const requiredKeys = ["name", "provider_url", "models_url", "quota_url", "supports_reasoning", "supports_web_search", "public_models", "request_format"];
+  if (requiredKeys.some((key) => !Object.hasOwn(suggested, key))) {
+    throw new Error("La configuration proposée est incomplète. Relancez l’assistance pour obtenir tous les paramètres.");
+  }
+  if (typeof suggested.name !== "string" || !suggested.name.trim() ||
+      typeof suggested.provider_url !== "string" || !suggested.provider_url.trim() ||
+      typeof suggested.models_url !== "string" || !suggested.models_url.trim() ||
+      typeof suggested.quota_url !== "string" ||
+      !["supports_reasoning", "supports_web_search", "public_models"].every((key) => typeof suggested[key] === "boolean")) {
+    throw new Error("La configuration proposée doit inclure un nom, des URL valides et les capacités du fournisseur.");
+  }
+  const formatKeys = ["protocol", "path", "headers", "body", "response_path", "models_path", "model_id_path", "model_name_path"];
+  if (!suggested.request_format || typeof suggested.request_format !== "object" || Array.isArray(suggested.request_format) ||
+      formatKeys.some((key) => !Object.hasOwn(suggested.request_format, key)) ||
+      formatKeys.filter((key) => !["headers", "body"].includes(key)).some((key) =>
+        typeof suggested.request_format[key] !== "string" || !suggested.request_format[key].trim()) ||
+      !suggested.request_format.headers || typeof suggested.request_format.headers !== "object" || Array.isArray(suggested.request_format.headers) ||
+      !suggested.request_format.body || typeof suggested.request_format.body !== "object" || Array.isArray(suggested.request_format.body)) {
+    throw new Error("Le format de requête proposé est incomplet. Relancez l’assistance pour obtenir tous ses champs.");
+  }
   const merged = { ...config, ...suggested };
+  merged.enabled = config.enabled;
   for (const key of ["provider_url", "models_url", "quota_url"]) if (merged[key]) merged[key] = validateProviderURL(merged[key], key !== "provider_url");
   const normalized = merged.provider_url ? normalizeCustomProvider(merged, "draft") : merged;
   return {
@@ -71,7 +95,7 @@ async function assist(env: any, body: any) {
       name: String(normalized.name || "").slice(0, 80), provider_url: String(normalized.provider_url || ""), models_url: String(normalized.models_url || ""),
       quota_url: String(normalized.quota_url || ""), supports_reasoning: normalized.supports_reasoning === true,
       supports_web_search: normalized.supports_web_search === true, request_format: normalized.request_format || null,
-      public_models: normalized.public_models === true,
+      public_models: normalized.public_models === true, enabled: config.enabled,
     },
     explanation: String(suggested.explanation || "Configuration proposée par le modèle sélectionné.").slice(0, 1000),
   };
