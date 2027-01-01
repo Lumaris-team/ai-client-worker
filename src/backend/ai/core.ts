@@ -257,8 +257,9 @@ async function callGemini(env, { accountId, gatewayId, message, maxTokens, aigHe
   if (!token || !config) return { ok:false, error:"Gemini non configuré" };
   const gateway = config.cloudflare_managed && accountId && gatewayId && config.gateway_route;
   const base = gateway ? `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/${config.gateway_route}` : config.provider_url;
+  const apiVersion = gateway ? "v1" : "v1beta";
   const response = await fetch(
-    `${base}/v1beta/models/${model}:generateContent`,
+    `${base.replace(/\/$/, "")}/${apiVersion}/models/${model}:generateContent`,
     {
       method: "POST",
       headers: {

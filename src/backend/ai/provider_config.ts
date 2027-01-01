@@ -54,7 +54,7 @@ const BUILTIN: Record<string, Omit<AIProviderConfig, "models" | "default_paramet
     transport: "gemini_generate", supports_reasoning: true, supports_web_search: true,
     gateway_route: "google-ai-studio",
     request_format: {
-      protocol: "gemini_generate", path: "/v1beta/models/{{model}}:generateContent",
+      protocol: "gemini_generate", path: "/v1/models/{{model}}:generateContent",
       headers: { "Content-Type": "application/json", "x-goog-api-key": "{{token}}" },
       body: { systemInstruction: { parts: [{ text: "{{system}}" }] }, contents: [{ role: "user", parts: [{ text: "{{prompt}}" }] }], generationConfig: { maxOutputTokens: "{{max_tokens}}" } },
       response_path: "candidates.0.content.parts", models_path: "models", model_id_path: "name", model_name_path: "displayName",

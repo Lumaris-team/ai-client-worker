@@ -15,7 +15,7 @@ test('Gemini translation uses the configured exact model through the workspace g
   const env={GEMINI_API_TOKEN:'gem-secret',CLOUDFLARE_ACCOUNT_ID:'account-1',AI_GATEWAY_WORKSPACE:'workspace'};
   const result=await translateWithGemini(env,{text,source:'en',target:'fr',model:'gemini-test',preserveTechnical:true});
   assert.equal(result.ok,true);assert.equal(result.translation,'La fonction est continue.');
-  assert.match(requestUrl,/\/workspace\/google-ai-studio\/v1beta\/models\/gemini-test:generateContent$/);
+  assert.match(requestUrl,/\/workspace\/google-ai-studio\/v1\/models\/gemini-test:generateContent$/);
   assert.equal(requestHeaders.get('x-goog-api-key'),'gem-secret');
   const prompt=requestBody.contents[0].parts[0].text;
   assert.match(prompt,/The function is continuous\./);

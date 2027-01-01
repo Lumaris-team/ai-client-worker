@@ -251,6 +251,8 @@ Workspace `/run` requests use their saved per-context provider priority plan. Re
 
 Provider keys can be supplied in the settings UI or via the existing managed secret controls (`GEMINI_API_TOKEN`, `GROQ_API_TOKEN`, `OPENROUTER_API_TOKEN`, `OPENAI_API_TOKEN`, `ANTHROPIC_API_TOKEN`, and `HACKCLUB_API_TOKEN`). Existing secret bindings are kept as a migration fallback; new custom provider keys are encrypted in D1. `AI_GATEWAY_AUTH_TOKEN` is created in AI Gateway Settings with the `Run` permission and sent as `cf-aig-authorization` to authenticated gateways.
 
+Gemini requests routed through Cloudflare AI Gateway use the documented Google AI Studio `/v1/models/{model}:generateContent` endpoint. Direct Google API requests use `/v1beta/models/{model}:generateContent`.
+
 Every provider request also receives a formatting contract: strict JSON outputs keep their exact schema, while human-readable text uses Markdown, semantic highlight/underline tags, an allowlisted color palette, and LaTeX delimiters. The workspace renderer escapes arbitrary HTML and only renders the supported formatting subset.
 
 ### Limits (`limits.js`)
