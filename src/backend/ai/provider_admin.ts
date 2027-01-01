@@ -64,7 +64,17 @@ async function assist(env: any, body: any) {
   ].filter(Boolean).join("\n\n");
   const search = mode === "complete" || body?.search === true;
   const searchQuery = `${config.name || "AI provider"} official API documentation model list endpoint quota ${config.provider_url}`.slice(0, 280);
-  const raw = await reviewerCall(env, body?.reviewer, prompt, search, searchQuery);
+  let raw: string;
+  let searchFallback = false;
+  try {
+    raw = await reviewerCall(env, body?.reviewer, prompt, search, searchQuery);
+  } catch (error) {
+    const isGemini = String(body?.reviewer?.provider || "").toLowerCase() === "gemini";
+    const quotaFailure = /\b429\b|quota|resource_exhausted|rate.?limit/i.test(String(error?.message || ""));
+    if (!search || !isGemini || !quotaFailure) throw error;
+    raw = await reviewerCall(env, body?.reviewer, prompt, false, searchQuery);
+    searchFallback = true;
+  }
   const suggested = parseAssistantJSON(raw);
   const requiredKeys = ["name", "provider_url", "models_url", "quota_url", "supports_reasoning", "supports_web_search", "public_models", "request_format"];
   if (requiredKeys.some((key) => !Object.hasOwn(suggested, key))) {
@@ -90,6 +100,7 @@ async function assist(env: any, body: any) {
   merged.enabled = config.enabled;
   for (const key of ["provider_url", "models_url", "quota_url"]) if (merged[key]) merged[key] = validateProviderURL(merged[key], key !== "provider_url");
   const normalized = merged.provider_url ? normalizeCustomProvider(merged, "draft") : merged;
+  const explanation = String(suggested.explanation || "Configuration proposée par le modèle sélectionné.").slice(0, 850);
   return {
     suggestion: {
       name: String(normalized.name || "").slice(0, 80), provider_url: String(normalized.provider_url || ""), models_url: String(normalized.models_url || ""),
@@ -97,7 +108,7 @@ async function assist(env: any, body: any) {
       supports_web_search: normalized.supports_web_search === true, request_format: normalized.request_format || null,
       public_models: normalized.public_models === true, enabled: config.enabled,
     },
-    explanation: String(suggested.explanation || "Configuration proposée par le modèle sélectionné.").slice(0, 1000),
+    explanation: `${explanation}${searchFallback ? " La recherche web a échoué sur un quota; vérifiez les URL avant d’appliquer cette proposition." : ""}`.slice(0, 1000),
   };
 }
 

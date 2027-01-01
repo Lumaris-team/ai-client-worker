@@ -293,6 +293,15 @@ async function callGemini(env, { accountId, gatewayId, message, maxTokens, aigHe
       const error = body?.error && typeof body.error === "object" ? body.error : null;
       const googleQuota = error?.status === "RESOURCE_EXHAUSTED" ||
         error?.details?.some((detail) => Array.isArray(detail?.violations));
+      const quotaIds = [...new Set((error?.details || []).flatMap((detail) =>
+        Array.isArray(detail?.violations)
+          ? detail.violations.map((violation) => {
+              if (!violation || typeof violation !== "object" || !("quotaId" in violation)) return "";
+              const { quotaId } = violation;
+              return typeof quotaId === "string" && /^[A-Za-z0-9_.-]{1,100}$/.test(quotaId) ? quotaId : "";
+            }).filter(Boolean)
+          : []
+      ))].slice(0, 3);
       const errors = Array.isArray((body as any)?.errors) ? (body as any).errors : [];
       const code = error?.code ?? errors[0]?.code;
       let detail = String(
@@ -303,14 +312,16 @@ async function callGemini(env, { accountId, gatewayId, message, maxTokens, aigHe
       detail = detail.slice(0, 240);
       logWarn("ai.gemini.gateway_429", {
         route: config.gateway_route,
+        model,
         code: code == null ? "" : String(code).slice(0, 40),
         retryAfter: response.headers.get("retry-after") || "",
         googleQuota,
+        quotaIds,
       });
       const source = code === 2018 || code === "2018"
         ? "Limite Cloudflare AI Gateway atteinte (code 2018)"
         : googleQuota
-          ? "Quota Google Gemini (réponse relayée par Cloudflare AI Gateway)"
+          ? `Quota Google Gemini (${[model, ...quotaIds].join(" · ")}) (réponse relayée par Cloudflare AI Gateway)`
           : "HTTP 429 renvoyé par Cloudflare AI Gateway pour Gemini";
       const ending = detail ? (/[.!?]$/.test(detail) ? "" : ".") : ".";
       return { ok: false, error: `${source}${detail ? ` — ${detail}` : ""}${ending}` };

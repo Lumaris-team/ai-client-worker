@@ -82,7 +82,7 @@ test('a Google quota response forwarded by the Gateway is attributed to Google',
   }, 'gemini:gemini-2.5-flash', 'Bonjour', { plan, gatewayId: 'workspace' });
 
   assert.equal(result.ok, false);
-  assert.match(result.error, /^Quota Google Gemini \(réponse relayée par Cloudflare AI Gateway\)/);
+  assert.match(result.error, /^Quota Google Gemini \(gemini-2\.5-flash · GenerateRequestsPerMinutePerProject\) \(réponse relayée par Cloudflare AI Gateway\)/);
   assert.match(result.error, /You exceeded your current quota/);
   assert.match(result.error, /billing details\.$/);
 });

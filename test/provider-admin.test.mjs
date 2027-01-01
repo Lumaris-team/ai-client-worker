@@ -145,6 +145,66 @@ test('provider assistance completes every setting including the model catalog UR
   assert.match(prompt, /format complet des requêtes/);
 });
 
+test('Gemini provider assistance retries without Google Search after a search quota error', async (t) => {
+  const requestFormat = {
+    protocol: 'openai_chat',
+    path: '/chat/completions',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer {{token}}' },
+    body: { model: '{{model}}', messages: [{ role: 'user', content: '{{prompt}}' }], max_tokens: '{{max_tokens}}' },
+    response_path: 'choices.0.message.content',
+    models_path: 'data',
+    model_id_path: 'id',
+    model_name_path: 'name',
+  };
+  const suggestion = {
+    name: 'Example AI',
+    provider_url: 'https://api.example.com/v1',
+    models_url: 'https://api.example.com/v1/models',
+    quota_url: '',
+    supports_reasoning: false,
+    supports_web_search: false,
+    public_models: false,
+    enabled: true,
+    request_format: requestFormat,
+    explanation: 'Configuration proposée.',
+  };
+  const requestBodies = [];
+  const env = {
+    GEMINI_API_TOKEN: 'google-api-key',
+    CLOUDFLARE_ACCOUNT_ID: 'account-1',
+    AI_GATEWAY_WORKSPACE: 'workspace',
+  };
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const requestBody = JSON.parse(init.body);
+    requestBodies.push(requestBody);
+    if (requestBody.tools?.some((tool) => tool.google_search)) {
+      return Response.json({
+        error: {
+          code: 429,
+          status: 'RESOURCE_EXHAUSTED',
+          message: 'Search quota exceeded',
+          details: [{ violations: [{ quotaId: 'GroundingRequestsPerDayPerProject' }] }],
+        },
+      }, { status: 429 });
+    }
+    return Response.json({
+      candidates: [{ content: { parts: [{ text: JSON.stringify(suggestion) }] } }],
+    });
+  });
+
+  const result = await AIProviderAdmin(env, '/assist', 'POST', {
+    mode: 'complete',
+    draft: { name: 'Example AI', enabled: true },
+    reviewer: { provider: 'gemini', model: 'gemini-2.5-flash' },
+  });
+
+  assert.equal(result.suggestion.models_url, suggestion.models_url);
+  assert.equal(requestBodies.length, 2);
+  assert.ok(requestBodies[0].tools.some((tool) => tool.google_search));
+  assert.equal('tools' in requestBodies[1], false);
+  assert.match(result.explanation, /recherche web a échoué sur un quota/i);
+});
+
 test('provider assistance rejects a partial suggestion instead of applying an incomplete setup', async (t) => {
   const partial = { name: 'Example AI', provider_url: 'https://api.example.com/v1', request_format: {} };
   const env = {
