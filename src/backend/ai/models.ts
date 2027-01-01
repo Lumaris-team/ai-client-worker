@@ -18,6 +18,23 @@ function valueAt(object, path) {
   return String(path || "").split(".").filter(Boolean).reduce((value, part) => value?.[/^\d+$/.test(part) ? Number(part) : part], object);
 }
 
+function catalogResponseShape(data) {
+  if (data === null) return "null";
+  if (Array.isArray(data)) return "un tableau JSON";
+  if (typeof data !== "object") return `une valeur ${typeof data}`;
+  const keys = Object.keys(data).slice(0, 8);
+  return keys.length ? `un objet avec les propriétés ${keys.join(", ")}` : "un objet vide";
+}
+
+function invalidCatalogError(config, data) {
+  const path = config.provider_id === "workers"
+    ? "result.items ou result"
+    : `le champ models_path « ${config.request_format?.models_path || "data"} »`;
+  return new Error(
+    `${config.name || config.provider_id} : la réponse du catalogue ne contient pas une liste de modèles à ${path} (${catalogResponseShape(data)} reçu). Vérifiez l’URL des modèles et le champ models_path.`
+  );
+}
+
 function modelInfo(provider, m, includeImages) {
   let id = String(m?.id || "").trim();
   let label = m?.display_name || m?.name || id;
@@ -92,7 +109,7 @@ async function workersBindingModels(env, includeImages) {
           timer = setTimeout(() => reject(Object.assign(new Error("timeout"), { name: "TimeoutError" })), 9000);
         }),
       ]);
-      if (!Array.isArray(rows)) throw new Error("format");
+      if (!Array.isArray(rows)) throw new Error("La liaison Workers AI n’a pas renvoyé une liste de modèles.");
     } catch (error) {
       if (page === 1) throw error;
       logWarn("ai.catalog.binding_page_failed", { page, error: errMsg(error) });
@@ -159,9 +176,18 @@ async function catalog(env, provider, includeImages, configOverride = null, toke
       // the API key never reaches another host.
       const response = await fetch(url.toString(), { headers, signal: AbortSignal.timeout(9000), redirect: "manual" });
       if (!response.ok) throw new Error(String(response.status));
-      const data: any = await response.json();
-      const rows = provider === "workers" ? data.result?.items ?? data.result : valueAt(data, config.request_format?.models_path || "data");
-      if (!Array.isArray(rows) || data.success === false) throw new Error("format");
+      let data: any;
+      try {
+        data = await response.json();
+      } catch {
+        throw new Error(`L’URL des modèles a renvoyé un contenu qui n’est pas du JSON (HTTP ${response.status}).`);
+      }
+      const rows = provider === "workers" ? data?.result?.items ?? data?.result : valueAt(data, config.request_format?.models_path || "data");
+      if (data?.success === false) {
+        const code = data.errors?.find?.((item: any) => item?.code != null)?.code;
+        throw new Error(`${config.name || provider} a refusé la liste des modèles${code == null ? "" : ` (code ${String(code).slice(0, 40)})`}. Vérifiez la clé API et l’URL du catalogue.`);
+      }
+      if (!Array.isArray(rows)) throw invalidCatalogError(config, data);
       for (const raw of rows) {
         const row = !config.is_builtin ? {
           id: valueAt(raw, config.request_format?.model_id_path || "id"),

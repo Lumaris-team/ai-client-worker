@@ -164,3 +164,23 @@ test('provider assistance rejects a partial suggestion instead of applying an in
 
   assert.match(result.error, /configuration proposée est incomplète/i);
 });
+
+test('a provider test explains when the catalog path does not contain a model list', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    data: [{ id: 'model-a', name: 'Model A' }],
+  }));
+  const requestDraft = {
+    ...draft,
+    request_format: { ...draft.request_format, models_path: 'models' },
+  };
+
+  const result = await AIProviderAdmin({}, '/test', 'POST', {
+    draft: requestDraft,
+    token: 'provider-secret-123',
+  });
+
+  assert.equal(result.ok, false);
+  assert.match(result.error, /models_path « models »/);
+  assert.match(result.error, /propriétés data/);
+  assert.doesNotMatch(result.error, /^format$/);
+});
