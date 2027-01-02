@@ -5,7 +5,6 @@ import './resolve.mjs';
 const { packGatewayMetadata, unpackGatewayMetadata, storedContent } = await import('../src/backend/ai/gateway_metadata.ts');
 const { getConversations, getConversationMessages } = await import('../src/backend/ai/gateway_logs.ts');
 const { recordExchange } = await import('../src/backend/ai/core.ts');
-const { synthesizeLumaSpeech, playableAudio } = await import('../src/backend/ai/speech.ts');
 
 const message = {
   conversationId: 'luma-123456789012', conversationName: 'Mes notes', userId: 'yoan',
@@ -53,34 +52,10 @@ test('a recorded exchange can be listed and reopened', async t => {
   assert.equal((await getConversations(env, 100, 0, 'yoan')).historyError, 'history_unavailable');
 });
 
-test('raw audio becomes a readable WAV file', () => {
-  const pcm = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]);
-  const result = playableAudio({ candidates: [{ content: { parts: [{ inlineData: { mimeType: 'audio/L16;rate=24000', data: pcm.toString('base64') } }] } }] });
-  const wav = Buffer.from(result.audio, 'base64');
-  assert.equal(result.mime, 'audio/wav');
-  assert.equal(wav.toString('ascii', 0, 4), 'RIFF');
-  assert.equal(wav.readUInt32LE(4), wav.length - 8);
-  assert.equal(wav.readUInt32LE(24), 24000);
-  assert.equal(wav.toString('ascii', 46, 50), 'data');
-  assert.equal(wav.readUInt32LE(50), pcm.length);
-  assert.deepEqual(wav.subarray(54), pcm);
-});
-
-test('the voice falls back to the simple request, then to the next model', async t => {
-  const calls = [];
-  t.mock.method(console, 'warn', () => {});
-  t.mock.method(console, 'log', () => {});
-  t.mock.method(globalThis, 'fetch', async (url, init) => {
-    calls.push({ url, body: JSON.parse(init.body) });
-    if (calls.length === 1) return Response.json({ error: {} }, { status: 400 });
-    if (calls.length === 2) return Response.json({ error: {} }, { status: 429 });
-    return Response.json({ candidates: [{ content: { parts: [{ inlineData: { mimeType: 'audio/wav', data: 'UklGRg==' } }] } }] });
-  });
-  const result = await synthesizeLumaSpeech({ GEMINI_API_TOKEN: 'secret' }, { text: 'Bonjour.' });
-  assert.equal(result.ok, true);
-  assert.equal(calls.length, 3);
-  assert.ok(calls[1].body.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName);
-  assert.match(calls[2].url, /lite/);
-  assert.equal((await synthesizeLumaSpeech({}, { text: 'Bonjour.' })).error, 'speech_not_configured');
-  assert.equal((await synthesizeLumaSpeech({ GEMINI_API_TOKEN: 'secret' }, { text: '' })).error, 'invalid_speech');
+test('the obsolete remote speech endpoint is unavailable', async () => {
+  const { default: worker } = await import('../src/index.ts');
+  const response = await worker.fetch(new Request('https://ai.test/speech', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: 'Bonjour.' }),
+  }), {}, {});
+  assert.equal(response.status, 404);
 });

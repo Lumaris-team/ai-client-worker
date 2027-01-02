@@ -1,7 +1,9 @@
 // Vectorize index of conversation messages — semantic search over chats.
-// The conversation text itself stays in AI Gateway logs (the existing,
-// effectively unlimited store); vectors carry ids + metadata only, so
-// conversations can be searched/re-ranked without duplicating full text.
+// Raw conversation text is stored in AI Gateway log metadata. Vectorize also
+// stores numerical embeddings derived from message text (up to 4,000 chars),
+// with conversation/account, role, gateway and timestamp metadata. Embeddings
+// are not raw text, but they are sensitive derived data and must be deleted
+// alongside the source logs when a conversation is deleted.
 
 const EMBED_MODEL = "@cf/baai/bge-m3";
 const EMBED_TEXT_LIMIT = 4000;

@@ -882,7 +882,7 @@ Planned AI improvements:
 - **Fine-tuned Models**: Custom models for specific subjects
 - **AI Agents**: Autonomous AI agents for complex tasks
 - **Collaborative AI**: Multi-user AI sessions
-- **Voice AI**: Speech-to-text and text-to-speech capabilities
+- **Speech**: Luma text-to-speech runs on each device; this worker handles only configured speech-to-text requests.
 
 ---
 

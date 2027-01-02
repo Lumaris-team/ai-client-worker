@@ -42,7 +42,9 @@
     { "name": "AI_GATEWAY_AUTH_TOKEN", "text": "" }
   ],
 
-  // D1 — conversations + deleted chats live in the shared `storage` database
+  // D1: `storage` holds file metadata + legacy chat tombstones; `SETTINGS_DB`
+  // holds preferences/configuration/usage. Chat text is in AI Gateway logs;
+  // Vectorize stores embeddings and conversation metadata.
   "d1_databases": [
     {
       "binding": "storage",

@@ -6,6 +6,7 @@ const { AIfunction } = await import('../src/backend/ai/index.ts');
 const { listModels, chatCatalog } = await import('../src/backend/ai/models.ts');
 const { modelQuota, readRates } = await import('../src/backend/ai/quotas.ts');
 const { callModel } = await import('../src/backend/ai/core.ts');
+const { unpackGatewayMetadata } = await import('../src/backend/ai/gateway_metadata.ts');
 
 const keys = {
   ANTHROPIC_API_TOKEN:'ant-secret', OPENROUTER_API_TOKEN:'router-secret', OPENAI_API_TOKEN:'oa-secret',
@@ -97,7 +98,7 @@ test('Responses, Messages and OpenRouter chat completions use the selected model
   for (const model of ['openai:gpt-demo','anthropic:claude-demo','openrouter:org/gpt-demo:free']) {
     const result = await chat(model);
     assert.equal(result.response,'bonjour',JSON.stringify(result));
-    assert.equal(result.gatewayMetadata.gateway.metadata.model,model);
+    assert.equal(unpackGatewayMetadata(result.gatewayMetadata.gateway.metadata).model,model);
   }
   assert.deepEqual(calls,[
     ['https://api.openai.com/v1/responses','gpt-demo','Bearer oa-secret'],
